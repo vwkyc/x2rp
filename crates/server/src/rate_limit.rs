@@ -2,11 +2,20 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use parking_lot::RwLock;
+
+/// Default sustained per-client limit for routes and non-auth edge traffic.
+pub const DEFAULT_GENERAL_RPM: u32 = 500;
+/// Default per-client burst for routes and non-auth edge traffic.
+pub const DEFAULT_GENERAL_BURST: u32 = 220;
+/// Upper bound on custom per-route requests per minute.
+pub const MAX_ROUTE_RPM: u32 = 1_000_000;
+/// Upper bound on custom per-route burst size.
+pub const MAX_ROUTE_BURST: u32 = 100_000;
 
 // Cap map size so unbounded client IPs cannot grow RAM forever. Many source IPs can churn entries and obtain a fresh burst (classic in-memory limiter tradeoff).
 const SHARDS: usize = 16;
@@ -182,6 +191,74 @@ impl RateTier {
     }
 }
 
+/// Scale a route's burst proportionally to the default 500/min -> 220 burst ratio.
+pub fn default_burst_for_rpm(rpm: u32) -> u32 {
+    let scaled =
+        (u64::from(rpm) * u64::from(DEFAULT_GENERAL_BURST)) / u64::from(DEFAULT_GENERAL_RPM);
+    scaled.clamp(1, u64::from(MAX_ROUTE_BURST)) as u32
+}
+
+/// Validate a route's persisted rate-limit configuration.
+/// `None` uses the default limit; `Some(0)` disables limiting; `Some(1..=MAX_ROUTE_RPM)`
+/// configures a custom per-route limiter with an optional custom burst.
+pub fn validate_route_rate_limit(
+    rpm: Option<u32>,
+    burst: Option<u32>,
+) -> Result<(Option<u32>, Option<u32>), &'static str> {
+    match (rpm, burst) {
+        (None, None) => Ok((None, None)),
+        (Some(0), None) => Ok((Some(0), None)),
+        (Some(0), Some(_)) => Err("rate_limit_burst cannot be set when rate limiting is disabled"),
+        (None, Some(_)) => Err("rate_limit_rpm is required when rate_limit_burst is set"),
+        (Some(r), b) => {
+            if r > MAX_ROUTE_RPM {
+                return Err("rate_limit_rpm exceeds maximum");
+            }
+            if let Some(b_val) = b
+                && (b_val == 0 || b_val > MAX_ROUTE_BURST)
+            {
+                return Err("rate_limit_burst must be between 1 and 100000");
+            }
+            Ok((Some(r), b))
+        }
+    }
+}
+
+/// Runtime rate-limit policy for a single published route.
+pub enum RouteRateLimit {
+    /// Share the proxy's default per-client general tier (500/min, burst 220).
+    Default,
+    /// Skip rate limiting for requests matching this route.
+    Disabled,
+    /// Dedicated per-route GCRA tier.
+    Custom(Arc<RateTier>),
+}
+
+impl std::fmt::Debug for RouteRateLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default => f.write_str("Default"),
+            Self::Disabled => f.write_str("Disabled"),
+            Self::Custom(_) => f.write_str("Custom(..)"),
+        }
+    }
+}
+
+impl RouteRateLimit {
+    pub fn from_config(rpm: Option<u32>, burst: Option<u32>) -> Self {
+        match rpm {
+            None => Self::Default,
+            Some(0) => Self::Disabled,
+            Some(r) => {
+                let r = r.min(MAX_ROUTE_RPM);
+                let b =
+                    burst.map_or_else(|| default_burst_for_rpm(r), |b| b.clamp(1, MAX_ROUTE_BURST));
+                Self::Custom(Arc::new(RateTier::new(r, b)))
+            }
+        }
+    }
+}
+
 /// Per-client limits on the HTTPS edge.
 pub struct RateLimiter {
     /// Every request; sized for media clients that fetch many thumbnails at once.
@@ -193,7 +270,7 @@ pub struct RateLimiter {
 impl Default for RateLimiter {
     fn default() -> Self {
         Self {
-            general: RateTier::new(500, 220),
+            general: RateTier::new(DEFAULT_GENERAL_RPM, DEFAULT_GENERAL_BURST),
             auth: RateTier::new(40, 15),
         }
     }
@@ -288,6 +365,50 @@ mod tests {
         assert_eq!(
             client_key(ip("203.0.113.9")),
             client_key(ip("::ffff:203.0.113.9"))
+        );
+    }
+
+    #[test]
+    fn route_rate_limit_validation_and_policy_mapping() {
+        assert_eq!(validate_route_rate_limit(None, None), Ok((None, None)));
+        assert_eq!(
+            validate_route_rate_limit(Some(0), None),
+            Ok((Some(0), None))
+        );
+        assert_eq!(
+            validate_route_rate_limit(Some(1200), Some(300)),
+            Ok((Some(1200), Some(300)))
+        );
+        assert!(validate_route_rate_limit(Some(0), Some(10)).is_err());
+        assert!(validate_route_rate_limit(None, Some(10)).is_err());
+        assert!(validate_route_rate_limit(Some(100), Some(0)).is_err());
+        assert!(validate_route_rate_limit(Some(MAX_ROUTE_RPM + 1), None).is_err());
+        assert!(validate_route_rate_limit(Some(100), Some(MAX_ROUTE_BURST + 1)).is_err());
+
+        assert_eq!(
+            default_burst_for_rpm(DEFAULT_GENERAL_RPM),
+            DEFAULT_GENERAL_BURST
+        );
+        assert_eq!(default_burst_for_rpm(1), 1);
+
+        assert!(matches!(
+            RouteRateLimit::from_config(None, None),
+            RouteRateLimit::Default
+        ));
+        assert!(matches!(
+            RouteRateLimit::from_config(Some(0), None),
+            RouteRateLimit::Disabled
+        ));
+        let RouteRateLimit::Custom(tier) = RouteRateLimit::from_config(Some(60), Some(3)) else {
+            panic!("expected Custom tier");
+        };
+        let ip = client_key("203.0.113.5".parse().expect("ip"));
+        assert!(tier.check(ip));
+        assert!(tier.check(ip));
+        assert!(tier.check(ip));
+        assert!(
+            !tier.check(ip),
+            "custom burst of 3 must cap the 4th request"
         );
     }
 }

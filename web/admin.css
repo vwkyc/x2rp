@@ -137,6 +137,7 @@ body {
 
 /* Forms */
 .form-stack { display: grid; gap: 1rem; }
+.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
 .field { display: grid; gap: .35rem; }
 .field label { color: var(--ink-muted); font-size: .82rem; }
 .field .optional { margin-left: .3rem; color: var(--ink-faint); }
@@ -259,6 +260,7 @@ body {
   .topbar-inner { gap: 1.5rem; padding: 0 1rem; }
   .content { padding: 1.5rem 1rem 2rem; }
   .view-head { align-items: flex-start; }
+  .field-row { grid-template-columns: 1fr; }
   .list-connectors .list-head, .list-connectors .list-row { grid-template-columns: 1.3fr 1fr; }
   .list-connectors .list-head > :nth-child(3), .list-connectors .list-row > :nth-child(3) { display: none; }
   .list-routes .list-head, .list-routes .list-row { grid-template-columns: 1fr 1.5fr 44px; }

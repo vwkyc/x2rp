@@ -94,9 +94,10 @@ IPv4 or IPv6, and allowlists accept both. Rate limits group IPv6 clients by
 
 ### Security
 
-Routes can restrict clients to a list of IPs and CIDR blocks. Clients are
-rate limited (GCRA) to 500 requests per minute with a burst of 220, and the
-login endpoint to 40 per minute with a burst of 15; over-limit requests get
+Routes can restrict clients to a list of IPs and CIDR blocks. By default,
+clients are rate limited (GCRA) to 500 requests per minute with a burst of 220,
+which can be customized or turned off per route, while the login endpoint is
+always limited to 40 per minute with a burst of 15; over-limit requests get
 `429` with `Retry-After`.
 
 The console password is hashed with Argon2id using OWASP parameters. A login
@@ -136,11 +137,12 @@ request involves no file or database lookups, and requests to loopback
 origins reuse pooled keep-alive connections.
 
 Relayed connections open a stream on the connector's existing QUIC
-connection, so there is no TCP or TLS handshake between server and
-connector; the cost is one round trip to the connector and its TCP connect
-to the backend. Relay connections are not pooled, so idle ones never hold
-stream slots. On the server, Pingora's end of each tunnel is an in-memory
-pipe rather than a socket, costing no file descriptor or system call.
+connection and pipeline the request right behind the tunnel `Connect` frame,
+so there is no TCP or TLS handshake between server and connector and no extra
+setup round trip; the cost is one round trip to the connector and its local
+TCP connect to the backend. Relay connections are not pooled, so idle ones
+never hold stream slots. On the server, Pingora's end of each tunnel is an
+in-memory pipe rather than a socket, costing no file descriptor or system call.
 
 The QUIC masking layer keeps the kernel's UDP segmentation offload (GSO),
 receive coalescing (GRO) and batched receives, decrypts in place, and uses
@@ -207,7 +209,7 @@ on the private host. The token is shown once. The command installs the
 connector version matching the server:
 
 ```sh
-curl -fsSL https://github.com/vwkyc/x2rp/releases/download/v1.1.3/install-connector.sh | sudo bash -s -- --server https://x2rp.example.com --token '<token>'
+curl -fsSL https://github.com/vwkyc/x2rp/releases/download/v1.2.0/install-connector.sh | sudo bash -s -- --server https://x2rp.example.com --token '<token>'
 ```
 
 Keep connectors on the server's version. After upgrading the server, run the

@@ -8,6 +8,7 @@ use std::net::IpAddr;
 use x2rp_proto::ssrf::{is_local_direct_target_ip, is_strictly_dangerous_ip};
 
 use crate::proxy::{ADMIN_API_PORT, DNS_LOOKUP_TIMEOUT, ProxyResource};
+use crate::rate_limit::validate_route_rate_limit;
 
 use super::{GlobalState, Resource, is_valid_label, random_hex, verify_admin, verify_admin_read};
 
@@ -144,6 +145,10 @@ pub struct CreateResourceRequest {
     pub connector_id: Option<String>,
     #[serde(default)]
     pub allowed_client_cidrs: Vec<String>,
+    #[serde(default)]
+    pub rate_limit_rpm: Option<u32>,
+    #[serde(default)]
+    pub rate_limit_burst: Option<u32>,
 }
 
 pub async fn create_resource(
@@ -158,6 +163,11 @@ pub async fn create_resource(
     validate_subdomain(&subdomain)?;
     let connector_id = normalize_connector_id(req.connector_id);
     let allowed_client_cidrs = parse_allowlist(&req.allowed_client_cidrs)?;
+    let (rate_limit_rpm, rate_limit_burst) =
+        validate_route_rate_limit(req.rate_limit_rpm, req.rate_limit_burst).map_err(|reason| {
+            tracing::warn!("Invalid route rate limit: {reason}");
+            http::StatusCode::BAD_REQUEST
+        })?;
     validate_target(&req.target, connector_id.as_deref()).await?;
 
     let mut s = state.state.write().await;
@@ -178,6 +188,8 @@ pub async fn create_resource(
         enabled: true,
         connector_id,
         allowed_client_cidrs,
+        rate_limit_rpm,
+        rate_limit_burst,
     };
     s.resources.push(resource.clone());
     if let Err(e) = s.save() {
@@ -200,6 +212,10 @@ pub struct UpdateResourceRequest {
     #[serde(default, deserialize_with = "deserialize_present")]
     pub connector_id: Option<Option<String>>,
     pub allowed_client_cidrs: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub rate_limit_rpm: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    pub rate_limit_burst: Option<Option<u32>>,
 }
 
 pub async fn update_resource(
@@ -267,6 +283,23 @@ pub async fn update_resource(
     if let Some(allowlist) = allowlist {
         resource.allowed_client_cidrs = allowlist;
     }
+    if let Some(rpm) = req.rate_limit_rpm {
+        resource.rate_limit_rpm = rpm;
+        // Switching to default or off clears any previously stored custom burst
+        // unless the request explicitly supplies a burst (which validation checks).
+        if matches!(rpm, None | Some(0)) && req.rate_limit_burst.is_none() {
+            resource.rate_limit_burst = None;
+        }
+    }
+    if let Some(burst) = req.rate_limit_burst {
+        resource.rate_limit_burst = burst;
+    }
+    validate_route_rate_limit(resource.rate_limit_rpm, resource.rate_limit_burst).map_err(
+        |reason| {
+            tracing::warn!("Invalid route rate limit on update: {reason}");
+            http::StatusCode::BAD_REQUEST
+        },
+    )?;
     // Reject if a concurrent update changed target/connector between validation and write lock.
     if let Some((validated_target, validated_connector)) = validated_pair
         && (resource.target != validated_target || resource.connector_id != validated_connector)

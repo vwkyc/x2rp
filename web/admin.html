@@ -127,6 +127,25 @@
           <input type="text" id="route-allow" placeholder="203.0.113.10, 198.51.100.0/24" autocomplete="off">
           <p class="help">IPs or CIDR blocks, comma-separated. Leave empty to allow everyone.</p>
         </div>
+        <div class="field">
+          <label for="route-rate-mode">Rate limit</label>
+          <select id="route-rate-mode">
+            <option value="default">Default (500 / min)</option>
+            <option value="custom">Custom</option>
+            <option value="off">Off</option>
+          </select>
+          <p class="help" id="route-rate-help"></p>
+        </div>
+        <div id="route-rate-custom" class="field-row is-hidden">
+          <div class="field">
+            <label for="route-rate-rpm">Requests / min</label>
+            <input type="number" id="route-rate-rpm" min="1" max="1000000" step="1" placeholder="500" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="route-rate-burst">Burst<span class="optional">optional</span></label>
+            <input type="number" id="route-rate-burst" min="1" max="100000" step="1" placeholder="Auto" autocomplete="off">
+          </div>
+        </div>
       </div>
       <div class="sheet-actions">
         <button type="button" id="remove-route" class="button button-danger is-hidden">Delete</button>

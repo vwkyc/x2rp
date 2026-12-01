@@ -243,37 +243,13 @@ impl ConnectorManager {
         if !matches!(sent.await, Ok(Ok(()))) {
             warn!("Stream {stream_id} Connect not sent (connector channel full or closed)");
             self.remove_stream(stream_id);
-            return;
-        }
-
-        let failure = tokio::select! {
-            biased;
-            () = &mut cancelled => Some("downstream closed before connect".to_string()),
-            res = tokio::time::timeout(CONNECT_TIMEOUT, response_rx) => match res {
-                Ok(Ok(Ok(()))) => None,
-                Ok(Ok(Err(e))) => Some(format!("connection failed: {e}")),
-                Ok(Err(_)) => Some("connection cancelled".to_string()),
-                Err(_) => Some(format!(
-                    "connection timed out ({}s)",
-                    CONNECT_TIMEOUT.as_secs()
-                )),
-            },
-        };
-        if let Some(reason) = failure {
-            warn!("Stream {stream_id} {reason}");
-            self.remove_stream(stream_id);
             slot.release();
-            // A connect that lands after we gave up must not leave a backend open.
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                tx.send(Message::Reset { stream_id }),
-            )
-            .await;
             return;
         }
 
         let (mut rd, mut wr) = tokio::io::split(stream);
-        // Upload: stream → connector. read_buf + freeze avoids a copy per chunk.
+        // Pipeline upload behind Connect (1-RTT): credit-gated by STREAM_RECV_WINDOW so
+        // a failed connect can never queue unbounded data before ConnectErr returns.
         let upload = async {
             let mut buf = BytesMut::with_capacity(TUNNEL_READ_CHUNK);
             loop {
@@ -305,8 +281,23 @@ impl ConnectorManager {
                 }
             }
         };
-        // Download: connector → stream, until the stream is removed or the client write fails.
+        // Wait for ConnectOk on the download side, then drain response bytes to the client.
+        // Returns true if the connector must be sent a Reset (connect error, timeout, or write error).
         let download = async {
+            let failure = match tokio::time::timeout(CONNECT_TIMEOUT, response_rx).await {
+                Ok(Ok(Ok(()))) => None,
+                Ok(Ok(Err(e))) => Some(format!("connection failed: {e}")),
+                Ok(Err(_)) => Some("connection cancelled".to_string()),
+                Err(_) => Some(format!(
+                    "connection timed out ({}s)",
+                    CONNECT_TIMEOUT.as_secs()
+                )),
+            };
+            if let Some(reason) = failure {
+                warn!("Stream {stream_id} {reason}");
+                return true;
+            }
+
             let mut drained_since_grant = 0usize;
             let mut write_failed = false;
             while let Some(data) = to_socket_rx.recv().await {
@@ -330,27 +321,28 @@ impl ConnectorManager {
                 }
             }
             let _ = wr.shutdown().await;
-            // Client gone mid-response: full abort so the connector drops the backend.
-            if write_failed {
-                let _ = tx.send(Message::Reset { stream_id }).await;
-            }
+            write_failed
         };
 
-        // The stream ends with the download or downstream drop; a finished upload only half-closes.
+        // The stream ends with the download (or failed connect) or downstream drop;
+        // a finished upload only half-closes.
         tokio::pin!(download);
-        let aborted = tokio::select! {
+        let reset_needed = tokio::select! {
             biased;
-            () = &mut cancelled => true,
-            () = &mut download => false,
+            () = &mut cancelled => {
+                debug!("Stream {stream_id} downstream closed");
+                true
+            }
+            need_reset = &mut download => need_reset,
             () = upload => tokio::select! {
                 biased;
                 () = &mut cancelled => true,
-                () = &mut download => false,
+                need_reset = &mut download => need_reset,
             },
         };
         self.remove_stream(stream_id);
         slot.release();
-        if aborted {
+        if reset_needed {
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 tx.send(Message::Reset { stream_id }),
@@ -440,65 +432,144 @@ async fn await_cancel(cancel: Option<oneshot::Receiver<()>>) {
     }
 }
 
-/// One QUIC tunnel: `Connect` out, `ConnectOk` / `ConnectErr` back, then a splice.
+/// One QUIC tunnel: `Connect` and pipelined request bytes out on the first flight,
+/// `ConnectOk` / `ConnectErr` and response bytes back on the same RTT.
 /// Dropping the streams (or cancelling via `RelayPipe::drop`) resets the tunnel immediately.
 async fn quic_tunnel<S>(
     connection: &quinn::Connection,
     target: String,
-    mut stream: S,
+    stream: S,
     cancel: Option<oneshot::Receiver<()>>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    enum Outcome {
+        Cancelled,
+        Done(Result<(), String>),
+    }
+
     let cancelled = await_cancel(cancel);
     tokio::pin!(cancelled);
 
-    let open = async {
-        let (mut send, mut recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
-        let stream_id = send.id().index() as u32;
-        let connect = Message::Connect { stream_id, target }.frame();
-        send.write_all(&connect.map_err(|e| e.to_string())?)
-            .await
-            .map_err(|e| e.to_string())?;
-        match read_frame(&mut recv).await.map_err(|e| e.to_string())? {
-            Message::ConnectOk { .. } => Ok((send, recv)),
-            Message::ConnectErr { error, .. } => Err(format!("connection failed: {error}")),
-            other => Err(format!("unexpected {other:?}")),
-        }
-    };
     let (mut send, mut recv) = tokio::select! {
         biased;
         () = &mut cancelled => return Ok(()),
-        res = tokio::time::timeout(CONNECT_TIMEOUT, open) => {
-            res.map_err(|_| format!("connection timed out ({}s)", CONNECT_TIMEOUT.as_secs()))??
+        res = tokio::time::timeout(CONNECT_TIMEOUT, connection.open_bi()) => {
+            res.map_err(|_| format!("connection timed out ({}s)", CONNECT_TIMEOUT.as_secs()))?
+                .map_err(|e| e.to_string())?
         }
     };
-    // TUNNEL_READ_CHUNK, as the WSS pumps read: tokio's 8 KiB default means four
-    // times the stream writes, each taking the connection's lock.
-    let aborted = {
-        let mut joined = tokio::io::join(&mut recv, &mut send);
+    let stream_id = send.id().index() as u32;
+    let connect = match (Message::Connect { stream_id, target }).frame() {
+        Ok(frame) => frame,
+        Err(e) => {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            return Err(e.to_string());
+        }
+    };
+
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let outcome = {
+        // Upload: write Connect then immediately pump request bytes into the same QUIC
+        // stream (1-RTT pipelining). Starts with a 4 KiB uninitialized slab (fits typical
+        // HTTP GETs without zeroing 32 KiB), expanding to TUNNEL_READ_CHUNK on larger bodies,
+        // and passes frozen `Bytes` directly to Quinn via `write_chunk` (zero extra copy).
+        // QUIC's STREAM_RECV_WINDOW bounds in-flight data if backend connect fails.
+        let upload = async {
+            if send.write_chunk(Bytes::from(connect)).await.is_err() {
+                return;
+            }
+            let mut chunk_cap = 4096;
+            let mut buf = BytesMut::with_capacity(chunk_cap);
+            loop {
+                if buf.capacity() < 1024 {
+                    buf.reserve(chunk_cap);
+                }
+                match rd.read_buf(&mut buf).await {
+                    Ok(0) => {
+                        let _ = send.finish();
+                        return;
+                    }
+                    Err(_) => return,
+                    Ok(n) => {
+                        if n >= 4096 {
+                            chunk_cap = TUNNEL_READ_CHUNK;
+                        }
+                        let payload = buf.split().freeze();
+                        if send.write_chunk(payload).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Download: read ConnectOk/ConnectErr, then pull ordered chunks directly out of
+        // Quinn's receive buffer (no scratch allocation or extra copy, up to 32 KiB per read).
+        let download = async {
+            let reply = tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut recv))
+                .await
+                .map_err(|_| format!("connection timed out ({}s)", CONNECT_TIMEOUT.as_secs()))?
+                .map_err(|e| e.to_string())?;
+            match reply {
+                Message::ConnectOk { .. } => {}
+                Message::ConnectErr { error, .. } => {
+                    return Err(format!("connection failed: {error}"));
+                }
+                other => return Err(format!("unexpected {other:?}")),
+            }
+
+            loop {
+                match recv.read_chunk(TUNNEL_READ_CHUNK, true).await {
+                    Ok(Some(chunk)) => {
+                        if let Err(e) = wr.write_all(&chunk.bytes).await {
+                            return Err(format!("downstream write failed: {e}"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = wr.shutdown().await;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        debug!("QUIC tunnel read ended: {e}");
+                        return Err(e.to_string());
+                    }
+                }
+            }
+        };
+
+        tokio::pin!(download);
         tokio::select! {
             biased;
-            () = &mut cancelled => true,
-            res = tokio::io::copy_bidirectional_with_sizes(
-                &mut stream,
-                &mut joined,
-                TUNNEL_READ_CHUNK,
-                TUNNEL_READ_CHUNK,
-            ) => {
-                if let Err(e) = res {
-                    debug!("QUIC tunnel ended: {e}");
-                }
-                false
-            }
+            () = &mut cancelled => Outcome::Cancelled,
+            res = &mut download => Outcome::Done(res),
+            () = upload => tokio::select! {
+                biased;
+                () = &mut cancelled => Outcome::Cancelled,
+                res = &mut download => Outcome::Done(res),
+            },
         }
     };
-    if aborted {
-        let _ = send.reset(0u32.into());
-        let _ = recv.stop(0u32.into());
+
+    // Quinn implicitly finishes a dropped SendStream, so explicitly reset/stop on cancel or error.
+    match outcome {
+        Outcome::Cancelled => {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            Ok(())
+        }
+        Outcome::Done(Ok(())) => {
+            let _ = send.finish();
+            Ok(())
+        }
+        Outcome::Done(Err(e)) => {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            Err(e)
+        }
     }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -905,6 +976,129 @@ mod tests {
             .expect("read");
         assert_eq!(&echo, b"hello");
         drop(connector);
+    }
+
+    /// 1-RTT QUIC pipelining: request bytes must reach the connector right behind
+    /// `Connect`, before the connector has ever sent `ConnectOk`.
+    #[tokio::test]
+    async fn quic_tunnel_pipelines_request_before_connect_ok() {
+        let (server, connector, _endpoints) = quic_pair().await;
+        let manager = Arc::new(ConnectorManager::new("c".to_string(), Link::Quic(server)));
+
+        let fake = connector.clone();
+        tokio::spawn(async move {
+            let (mut send, mut recv) = fake.accept_bi().await.expect("tunnel stream");
+            let Message::Connect { stream_id, target } =
+                read_frame(&mut recv).await.expect("frame")
+            else {
+                panic!("expected Connect");
+            };
+            assert_eq!(target, "http://example.internal");
+
+            // Read the pipelined request BEFORE replying with ConnectOk.
+            let mut req = [0u8; 5];
+            tokio::time::timeout(Duration::from_secs(2), recv.read_exact(&mut req))
+                .await
+                .expect("request must be pipelined before ConnectOk")
+                .expect("pipelined read");
+            assert_eq!(&req, b"1-rtt");
+
+            let ok = Message::ConnectOk { stream_id }.frame().expect("frame");
+            send.write_all(&ok).await.expect("reply");
+            send.write_all(b"reply").await.expect("body");
+            let _ = send.finish();
+        });
+
+        let (mut client, stream) = duplex(64);
+        client.write_all(b"1-rtt").await.expect("write");
+        manager
+            .bridge_cancellable("http://example.internal", stream, None)
+            .expect("bridge should start");
+
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut resp))
+            .await
+            .expect("response should arrive")
+            .expect("read");
+        assert_eq!(&resp, b"reply");
+        drop(connector);
+    }
+
+    /// When a backend connect fails after pipelined request bytes were sent, the
+    /// server must drop the downstream stream cleanly and release the stream slot.
+    #[tokio::test]
+    async fn quic_tunnel_connect_err_after_pipelined_upload_frees_slot() {
+        let (server, connector, _endpoints) = quic_pair().await;
+        let manager = Arc::new(ConnectorManager::new("c".to_string(), Link::Quic(server)));
+
+        let fake = connector.clone();
+        tokio::spawn(async move {
+            let (mut send, mut recv) = fake.accept_bi().await.expect("tunnel stream");
+            let Message::Connect { stream_id, .. } = read_frame(&mut recv).await.expect("frame")
+            else {
+                panic!("expected Connect");
+            };
+            let err = Message::ConnectErr {
+                stream_id,
+                error: "connection refused".to_string(),
+            }
+            .frame()
+            .expect("frame");
+            send.write_all(&err).await.expect("reply");
+            let _ = send.finish();
+        });
+
+        let (mut client, stream) = duplex(64);
+        client
+            .write_all(b"GET / HTTP/1.1\r\n\r\n")
+            .await
+            .expect("write");
+        manager
+            .bridge_cancellable("http://example.internal", stream, None)
+            .expect("bridge should start");
+
+        let mut resp = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp))
+            .await
+            .expect("client must see EOF on ConnectErr")
+            .expect("read");
+        assert_eq!(n, 0);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while manager.active_streams.load(Ordering::Acquire) != 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(manager.active_streams.load(Ordering::Acquire), 0);
+        drop(connector);
+    }
+
+    /// 1-RTT WSS pipelining: request Data is sent right behind Connect without
+    /// waiting for ConnectOk.
+    #[tokio::test]
+    async fn wss_tunnel_pipelines_data_before_connect_ok() {
+        let (manager, mut rx) = test_manager(8);
+        let (mut peer_end, stream) = duplex(64);
+        peer_end.write_all(b"early-req").await.expect("write");
+        manager
+            .bridge_cancellable("http://example.internal", stream, None)
+            .expect("bridge should start");
+
+        let stream_id = next_matching(&mut rx, |m| match m {
+            Message::Connect { stream_id, .. } => Some(stream_id),
+            _ => None,
+        })
+        .await;
+        let payload = next_matching(&mut rx, |m| match m {
+            Message::Data {
+                stream_id: id,
+                payload,
+            } if id == stream_id => Some(payload),
+            _ => None,
+        })
+        .await;
+        assert_eq!(&payload[..], b"early-req");
     }
 
     /// A connected QUIC pair: (server side, connector side, endpoints to keep alive).

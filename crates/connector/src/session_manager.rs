@@ -181,18 +181,20 @@ async fn stream_handler(
     recv_outstanding: Arc<AtomicUsize>,
     outbound: mpsc::Sender<Message>,
 ) {
-    // Race DNS+TCP against the server abandoning the stream (Close drops the sender).
+    // Buffer pipelined Data arriving while dialing the backend (bounded by STREAM_RECV_WINDOW
+    // in `handle_message`; `recv_outstanding` is only released once written to the backend).
+    // An empty Close before any Data still aborts the backend dial immediately.
+    let mut early_data: Vec<Bytes> = Vec::new();
+    let mut request_closed = false;
     let connect = connect_backend(&target);
     tokio::pin!(connect);
     let connected = loop {
         tokio::select! {
             biased;
-            data = request_rx.recv() => match data {
-                None => break Err(io::Error::other("stream abandoned")),
-                Some(bytes) => {
-                    recv_outstanding.fetch_sub(bytes.len(), Ordering::AcqRel);
-                    debug!("Stream {stream_id} ignoring data before backend connect");
-                }
+            data = request_rx.recv(), if !request_closed => match data {
+                None if early_data.is_empty() => break Err(io::Error::other("stream abandoned")),
+                None => request_closed = true,
+                Some(bytes) => early_data.push(bytes),
             },
             result = &mut connect => break result,
         }
@@ -246,7 +248,16 @@ async fn stream_handler(
     };
     let upload = async {
         let mut drained_since_grant = 0usize;
-        while let Some(data) = request_rx.recv().await {
+        let mut early = early_data.into_iter();
+        loop {
+            let data = match early.next() {
+                Some(chunk) => chunk,
+                None if request_closed => break,
+                None => match request_rx.recv().await {
+                    Some(chunk) => chunk,
+                    None => break,
+                },
+            };
             let len = data.len();
             let written = wr.write_all(&data).await;
             recv_outstanding.fetch_sub(len, Ordering::AcqRel);
@@ -507,5 +518,66 @@ mod tests {
             matches!(result, Ok(Ok(0))),
             "backend connection must close after abort (got {result:?})"
         );
+    }
+
+    /// 1-RTT WSS pipelining: Data (and optional request-EOF Close) queued before
+    /// `connect_backend` finishes must be forwarded intact to the backend once connected.
+    #[tokio::test]
+    async fn stream_handler_forwards_pipelined_data_and_close_after_connect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let backend_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut received = Vec::new();
+            sock.read_to_end(&mut received).await.expect("read");
+            sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                .await
+                .expect("write");
+            received
+        });
+
+        let (request_tx, request_rx) = mpsc::channel(STREAM_QUEUE_CAPACITY);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+        let credit = Arc::new(SendCredit::new(STREAM_RECV_WINDOW));
+        let outstanding = Arc::new(AtomicUsize::new(0));
+
+        // Queue request bytes + request EOF BEFORE stream_handler even begins dialing.
+        let req = Bytes::from_static(b"GET / HTTP/1.1\r\n\r\n");
+        outstanding.fetch_add(req.len(), Ordering::AcqRel);
+        request_tx.send(req.clone()).await.expect("enqueue");
+        drop(request_tx);
+
+        let handler = tokio::spawn(stream_handler(
+            12,
+            format!("http://{addr}"),
+            request_rx,
+            credit,
+            outstanding.clone(),
+            outbound_tx,
+        ));
+
+        assert!(matches!(
+            next(&mut outbound_rx).await,
+            Message::ConnectOk { stream_id: 12 }
+        ));
+        let resp = match next(&mut outbound_rx).await {
+            Message::Data {
+                stream_id: 12,
+                payload,
+            } => payload,
+            other => panic!("expected Data, got {other:?}"),
+        };
+        assert_eq!(&resp[..], b"HTTP/1.1 200 OK\r\n\r\n");
+        assert!(matches!(
+            next(&mut outbound_rx).await,
+            Message::Close { stream_id: 12 }
+        ));
+
+        let received = backend_task.await.expect("backend join");
+        assert_eq!(received, &req[..]);
+        assert_eq!(outstanding.load(Ordering::Acquire), 0);
+        handler.await.expect("handler join");
     }
 }

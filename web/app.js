@@ -319,6 +319,24 @@ function syncOriginHints() {
 
 pick('#route-via').addEventListener('change', syncOriginHints);
 
+const RATE_HELP = {
+  default: '500 requests per minute per client, burst 220.',
+  custom: 'Per-client limit for this route. Leave burst empty to scale automatically.',
+  off: 'No per-client request limit on this route.',
+};
+
+function syncRateFields() {
+  const mode = pick('#route-rate-mode').value;
+  const custom = mode === 'custom';
+  pick('#route-rate-custom').classList.toggle('is-hidden', !custom);
+  pick('#route-rate-rpm').required = custom;
+  pick('#route-rate-rpm').disabled = !custom;
+  pick('#route-rate-burst').disabled = !custom;
+  pick('#route-rate-help').textContent = RATE_HELP[mode] || '';
+}
+
+pick('#route-rate-mode').addEventListener('change', syncRateFields);
+
 // A route may still name a connector that has since been deleted.
 function connectorOptions(selectedId) {
   const options = [{ id: '', name: 'This server' }, ...state.connectors];
@@ -338,6 +356,13 @@ function openEditor(route) {
   pick('#route-subdomain').value = route?.subdomain ?? '';
   pick('#route-origin').value = route?.target ?? '';
   pick('#route-allow').value = (route?.allowed_client_cidrs || []).join(', ');
+  const rpm = route?.rate_limit_rpm;
+  const burst = route?.rate_limit_burst;
+  const mode = rpm === 0 ? 'off' : rpm > 0 ? 'custom' : 'default';
+  pick('#route-rate-mode').value = mode;
+  pick('#route-rate-rpm').value = mode === 'custom' ? String(rpm) : '';
+  pick('#route-rate-burst').value = mode === 'custom' && burst != null ? String(burst) : '';
+  syncRateFields();
   pick('#route-title').textContent = route ? route.subdomain : 'New route';
   pick('#route-save').textContent = route ? 'Save' : 'Create';
   pick('#remove-route').classList.toggle('is-hidden', !route);
@@ -365,7 +390,38 @@ pick('#route-form').addEventListener('submit', async event => {
     const problem = targetProblem(target, connector_id);
     if (problem) { alert(problem); return; }
 
-    const body = { subdomain, target, connector_id, allowed_client_cidrs: splitList(pick('#route-allow').value) };
+    const rateMode = pick('#route-rate-mode').value;
+    let rate_limit_rpm = null;
+    let rate_limit_burst = null;
+    if (rateMode === 'off') {
+      rate_limit_rpm = 0;
+    } else if (rateMode === 'custom') {
+      const rpmText = pick('#route-rate-rpm').value.trim();
+      const parsedRpm = Number(rpmText);
+      if (!rpmText || !Number.isInteger(parsedRpm) || parsedRpm < 1 || parsedRpm > 1000000) {
+        alert('Requests per minute must be a whole number between 1 and 1,000,000.');
+        return;
+      }
+      rate_limit_rpm = parsedRpm;
+      const burstText = pick('#route-rate-burst').value.trim();
+      if (burstText) {
+        const parsedBurst = Number(burstText);
+        if (!Number.isInteger(parsedBurst) || parsedBurst < 1 || parsedBurst > 100000) {
+          alert('Burst must be a whole number between 1 and 100,000.');
+          return;
+        }
+        rate_limit_burst = parsedBurst;
+      }
+    }
+
+    const body = {
+      subdomain,
+      target,
+      connector_id,
+      allowed_client_cidrs: splitList(pick('#route-allow').value),
+      rate_limit_rpm,
+      rate_limit_burst,
+    };
     await (state.routeId
       ? request('PUT', '/resources/' + state.routeId, body)
       : request('POST', '/resources', body));

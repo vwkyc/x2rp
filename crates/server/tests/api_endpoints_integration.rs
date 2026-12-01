@@ -10,8 +10,9 @@ use tokio::sync::mpsc;
 use x2rp::{
     api::{
         self, AppState, CreateResourceRequest, GlobalState, ServerConfig, UpdateConnectorRequest,
-        auth_login, connector_get_settings, create_resource, delete_connector, list_connectors,
-        regenerate_connector_token, update_connector,
+        UpdateResourceRequest, auth_login, connector_get_settings, create_resource,
+        delete_connector, list_connectors, regenerate_connector_token, update_connector,
+        update_resource,
     },
     auth::{ADMIN_PASSWORD_MAX_LEN, hash_password},
     connector_manager::{ConnectorManager, Link},
@@ -45,6 +46,8 @@ fn create_request(subdomain: &str, target: &str, allowlist: &[&str]) -> CreateRe
         target: target.to_string(),
         connector_id: None,
         allowed_client_cidrs: allowlist.iter().map(ToString::to_string).collect(),
+        rate_limit_rpm: None,
+        rate_limit_burst: None,
     }
 }
 
@@ -182,6 +185,74 @@ async fn create_resource_validates_the_allowlist() {
     .expect("valid allowlist should be accepted")
     .0;
     assert_eq!(created.allowed_client_cidrs.len(), 2);
+}
+
+#[tokio::test]
+async fn resource_rate_limit_validates_and_updates_cleanly() {
+    let (state, headers) = admin_state(base_app_state());
+
+    // Invalid: burst set without rpm.
+    let mut bad = create_request("api", "http://127.0.0.1:8080", &[]);
+    bad.rate_limit_burst = Some(50);
+    assert_eq!(
+        create_resource(State(state.clone()), headers.clone(), Json(bad))
+            .await
+            .err(),
+        Some(StatusCode::BAD_REQUEST)
+    );
+
+    // Create with custom rpm + burst.
+    let mut custom = create_request("api", "http://127.0.0.1:8080", &[]);
+    custom.rate_limit_rpm = Some(1200);
+    custom.rate_limit_burst = Some(300);
+    let created = create_resource(State(state.clone()), headers.clone(), Json(custom))
+        .await
+        .expect("custom rate limit should succeed")
+        .0;
+    assert_eq!(created.rate_limit_rpm, Some(1200));
+    assert_eq!(created.rate_limit_burst, Some(300));
+
+    // Switch to off (rpm = 0) without explicitly clearing burst: burst clears automatically.
+    let updated = update_resource(
+        State(state.clone()),
+        headers.clone(),
+        Path(created.id.clone()),
+        Json(UpdateResourceRequest {
+            subdomain: None,
+            target: None,
+            enabled: None,
+            connector_id: None,
+            allowed_client_cidrs: None,
+            rate_limit_rpm: Some(Some(0)),
+            rate_limit_burst: None,
+        }),
+    )
+    .await
+    .expect("disabling rate limit should succeed")
+    .0;
+    assert_eq!(updated.rate_limit_rpm, Some(0));
+    assert_eq!(updated.rate_limit_burst, None);
+
+    // Switch back to default (rpm = null).
+    let reset = update_resource(
+        State(state),
+        headers,
+        Path(created.id),
+        Json(UpdateResourceRequest {
+            subdomain: None,
+            target: None,
+            enabled: None,
+            connector_id: None,
+            allowed_client_cidrs: None,
+            rate_limit_rpm: Some(None),
+            rate_limit_burst: None,
+        }),
+    )
+    .await
+    .expect("resetting rate limit to default should succeed")
+    .0;
+    assert_eq!(reset.rate_limit_rpm, None);
+    assert_eq!(reset.rate_limit_burst, None);
 }
 
 #[tokio::test]

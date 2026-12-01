@@ -21,7 +21,9 @@ use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::{FailToProxy, ProxyHttp, Session};
 
 use crate::connector_manager::{ConnectorManager, ConnectorRegistry};
-use crate::rate_limit::{ClientKey, RateLimiter, client_key, is_auth_sensitive_path};
+use crate::rate_limit::{
+    ClientKey, RateLimiter, RouteRateLimit, client_key, is_auth_sensitive_path,
+};
 use crate::security_headers::append_standard_security_headers;
 
 /// Shared with the create/update SSRF gate: same deadline to admit a resource as to route it.
@@ -214,12 +216,13 @@ impl L4Connect for RelayConnect {
     }
 }
 
-/// Pingora's end of the pipe. Dropping `RelayPipe` drops `_cancel`,
-/// immediately cancelling the connector tunnel and freeing its stream slot.
+/// Pingora's end of the pipe. Dropping `RelayPipe` drops `_cancel` before `stream`,
+/// immediately cancelling the connector tunnel and freeing its stream slot before
+/// the tunnel's upload loop can observe pipe EOF.
 #[derive(Debug)]
 struct RelayPipe {
-    stream: tokio::io::DuplexStream,
     _cancel: tokio::sync::oneshot::Sender<()>,
+    stream: tokio::io::DuplexStream,
 }
 
 impl VirtualSocket for RelayPipe {
@@ -267,6 +270,8 @@ pub struct ProxyResource {
     /// Client allowlist; empty admits everyone. `None` when the stored entries no
     /// longer parse, which admits no one.
     pub allowed_clients: Option<Vec<IpNet>>,
+    /// Per-client rate limit policy for this route.
+    pub rate_limit: RouteRateLimit,
 }
 
 impl ProxyResource {
@@ -279,11 +284,14 @@ impl ProxyResource {
                 tracing::error!("Resource {}: {e}; denying every client", resource.subdomain);
             })
             .ok();
+        let rate_limit =
+            RouteRateLimit::from_config(resource.rate_limit_rpm, resource.rate_limit_burst);
         Self {
             subdomain: resource.subdomain.clone(),
             target: resource.target.clone(),
             connector_id: resource.connector_id.clone(),
             allowed_clients,
+            rate_limit,
         }
     }
 
@@ -347,6 +355,18 @@ impl ProxyContext {
             .write()
             .retain(|_, (created, _)| created.elapsed() < DNS_CACHE_TTL);
         self.rate_limiter.cleanup_stale();
+        let custom_tiers: Vec<_> = self
+            .resources
+            .read()
+            .values()
+            .filter_map(|r| match &r.rate_limit {
+                RouteRateLimit::Custom(tier) => Some(Arc::clone(tier)),
+                RouteRateLimit::Default | RouteRateLimit::Disabled => None,
+            })
+            .collect();
+        for tier in custom_tiers {
+            tier.cleanup_stale();
+        }
     }
 
     /// First address of `host` that `allowed` admits. Names are cached briefly, and
@@ -436,16 +456,40 @@ impl ProxyHttp for Gateway {
             .as_deref()
             .is_some_and(|h| h.strip_prefix("x2rp.") == Some(self.ctx.domain.as_str()));
 
-        // Admin login draws the strict tier; everything else the media-friendly one.
+        // Resolve the route first so per-route rate limits apply to known routes while
+        // the admin host and unknown/malformed hosts always stay under the edge limiters.
+        let resource = if is_admin_host {
+            static ADMIN: LazyLock<Arc<ProxyResource>> = LazyLock::new(|| {
+                Arc::new(ProxyResource {
+                    subdomain: ADMIN_SUBDOMAIN.to_string(),
+                    target: ADMIN_API_TARGET.to_string(),
+                    connector_id: None,
+                    allowed_clients: Some(Vec::new()),
+                    rate_limit: RouteRateLimit::Default,
+                })
+            });
+            Some(Arc::clone(&ADMIN))
+        } else {
+            parsed_host
+                .as_deref()
+                .and_then(|host| self.ctx.resources.read().get(host).cloned())
+        };
+
+        // Admin login draws the strict tier; routes use their configured policy;
+        // everything else (admin console, 400/404) draws the general tier.
         // Keyed per IPv6 /64, or rotating the interface ID would reset the budget.
         let limiter = &self.ctx.rate_limiter;
-        let tier = if is_admin_host && is_auth_sensitive_path(req_header.uri.path()) {
-            &limiter.auth
-        } else {
-            &limiter.general
-        };
         let limit_key = ctx.client_ip.map_or(ClientKey::Unknown, client_key);
-        if !tier.check(limit_key) {
+        let rate_allowed = if is_admin_host && is_auth_sensitive_path(req_header.uri.path()) {
+            limiter.auth.check(limit_key)
+        } else {
+            match resource.as_deref().map(|r| &r.rate_limit) {
+                Some(RouteRateLimit::Disabled) => true,
+                Some(RouteRateLimit::Custom(tier)) => tier.check(limit_key),
+                Some(RouteRateLimit::Default) | None => limiter.general.check(limit_key),
+            }
+        };
+        if !rate_allowed {
             tracing::warn!(
                 "Rate limit exceeded: {} [req:{}]",
                 RequestLine(session, ctx.client_ip),
@@ -461,21 +505,8 @@ impl ProxyHttp for Gateway {
         ctx.host = host;
         let host = ctx.host.as_str();
 
-        let resource = if is_admin_host {
-            static ADMIN: LazyLock<Arc<ProxyResource>> = LazyLock::new(|| {
-                Arc::new(ProxyResource {
-                    subdomain: ADMIN_SUBDOMAIN.to_string(),
-                    target: ADMIN_API_TARGET.to_string(),
-                    connector_id: None,
-                    allowed_clients: Some(Vec::new()),
-                })
-            });
-            Arc::clone(&ADMIN)
-        } else {
-            let Some(resource) = self.ctx.resources.read().get(host).cloned() else {
-                return send_error_response(session, &ctx.request_id, StatusCode::NOT_FOUND).await;
-            };
-            resource
+        let Some(resource) = resource else {
+            return send_error_response(session, &ctx.request_id, StatusCode::NOT_FOUND).await;
         };
 
         // `None` is a stored allowlist that no longer parses: fail closed.
@@ -780,6 +811,8 @@ mod tests {
             enabled: true,
             connector_id: None,
             allowed_client_cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
+            rate_limit_rpm: None,
+            rate_limit_burst: None,
         };
         let parsed = ProxyResource::from_resource(&resource(&["203.0.113.0/24"]));
         assert_eq!(

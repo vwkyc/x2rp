@@ -47,6 +47,12 @@ pub struct Resource {
     pub connector_id: Option<String>,
     /// Client IPs and CIDR blocks admitted to this resource. Empty admits everyone.
     pub allowed_client_cidrs: Vec<String>,
+    /// Per-client rate limit in requests per minute (`None` = default 500/min, `Some(0)` = off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_rpm: Option<u32>,
+    /// Per-client burst size (`None` = derived from `rate_limit_rpm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_burst: Option<u32>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
