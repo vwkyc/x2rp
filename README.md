@@ -147,10 +147,13 @@ in-memory pipe rather than a socket, costing no file descriptor or system call.
 The QUIC masking layer keeps the kernel's UDP segmentation offload (GSO),
 receive coalescing (GRO) and batched receives, decrypts in place, and uses
 ChaCha8, an 8-round stream cipher that is cheap to run per packet. Path MTU
-discovery is capped so a masked packet still fits a 1500-byte MTU. Where the
-kernel has BBR, the installers set it as the TCP congestion control and `fq`
-as the default queueing discipline; `fq` applies to network interfaces from
-the next boot.
+discovery is capped so a masked packet still fits a 1500-byte MTU. Both the
+server and connector detect CPU AES hardware extensions at startup: hosts with
+AES instructions prefer AES-128-GCM, while hosts without them prefer
+ChaCha20-Poly1305 (enforced by server order on the HTTPS and QUIC listeners).
+Where the kernel has BBR, the installers set it as the TCP congestion control
+and `fq` as the default queueing discipline; `fq` applies to network interfaces
+from the next boot.
 
 ## Requirements
 
@@ -209,7 +212,7 @@ on the private host. The token is shown once. The command installs the
 connector version matching the server:
 
 ```sh
-curl -fsSL https://github.com/vwkyc/x2rp/releases/download/v1.2.0/install-connector.sh | sudo bash -s -- --server https://x2rp.example.com --token '<token>'
+curl -fsSL https://github.com/vwkyc/x2rp/releases/download/v1.2.1/install-connector.sh | sudo bash -s -- --server https://x2rp.example.com --token '<token>'
 ```
 
 Keep connectors on the server's version. After upgrading the server, run the

@@ -37,6 +37,7 @@ pub fn create_quic_endpoint(
         .with_no_client_auth()
         .with_cert_resolver(certs);
     tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.ignore_client_order = x2rp_proto::tls::prefers_chacha20();
     let crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(std::io::Error::other)?;
     let mut server_config = ServerConfig::with_crypto(Arc::new(crypto));

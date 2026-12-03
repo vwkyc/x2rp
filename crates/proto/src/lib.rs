@@ -18,6 +18,7 @@ use std::time::Duration;
 mod host;
 pub mod obfs;
 pub mod ssrf;
+pub mod tls;
 
 pub use host::*;
 

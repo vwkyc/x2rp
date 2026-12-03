@@ -14,7 +14,7 @@ use axum::{
     routing::{get, post, put},
 };
 use pingora_core::listeners::TcpSocketOptions;
-use pingora_core::listeners::tls::TlsSettings;
+use pingora_core::listeners::tls::Acceptor as TlsAcceptor;
 use tokio::sync::RwLock;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use x2rp::api::{self, AppState, GlobalState};
@@ -64,9 +64,21 @@ async fn run_server() -> anyhow::Result<()> {
         )
         .init();
 
-    rustls::crypto::ring::default_provider()
+    // Without AES instructions ChaCha20 suites lead, and the HTTPS and QUIC
+    // listeners pick by this order instead of the client's.
+    let prefer_chacha = x2rp_proto::tls::prefers_chacha20();
+    x2rp_proto::tls::crypto_provider(prefer_chacha)
         .install_default()
         .expect("Failed to install Rustls crypto provider");
+    tracing::info!(
+        "TLS cipher preference: {} (CPU AES hardware: {})",
+        if prefer_chacha {
+            "ChaCha20-Poly1305 (server order)"
+        } else {
+            "AES-128-GCM (client order)"
+        },
+        !prefer_chacha
+    );
 
     tracing::info!("Starting x2rp {}", env!("CARGO_PKG_VERSION"));
     // Hard-fail if a state file exists but cannot be loaded.
@@ -207,12 +219,13 @@ async fn run_server() -> anyhow::Result<()> {
     // Shared by the HTTPS and QUIC listeners; a renewal swaps it in place.
     let certs = tls::CertStore::load(tls::CERT_FILE, tls::KEY_FILE, &domain)
         .map_err(|e| e.context("TLS certificate could not be loaded"))?;
-    let tls_settings = || -> anyhow::Result<TlsSettings> {
-        let mut settings = TlsSettings::intermediate(tls::CERT_FILE, tls::KEY_FILE)?;
-        // With a resolver the paths go unused: every handshake asks the store.
-        settings.set_cert_resolver(certs.clone());
-        Ok(settings)
-    };
+    let mut tls_cfg = rustls::ServerConfig::builder_with_protocol_versions(&[
+        &rustls::version::TLS12,
+        &rustls::version::TLS13,
+    ])
+    .with_no_client_auth()
+    .with_cert_resolver(certs.clone());
+    tls_cfg.ignore_client_order = prefer_chacha;
 
     let conf = pingora_core::server::configuration::ServerConf {
         threads: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
@@ -226,15 +239,24 @@ async fn run_server() -> anyhow::Result<()> {
         conf,
     );
     server.bootstrap();
-    let mut http_service =
-        pingora_proxy::http_proxy_service(&server.configuration, Gateway::new(proxy_ctx));
+    let proxy_app = Arc::new(pingora_proxy::http_proxy(
+        &server.configuration,
+        Gateway::new(proxy_ctx),
+    ));
+    let mut http_service = pingora_core::services::listening::Service::new(
+        "Pingora HTTP Proxy Service".to_string(),
+        TlsProxyApp {
+            acceptor: TlsAcceptor::from_server_config(Arc::new(tls_cfg)),
+            inner: proxy_app,
+        },
+    );
 
     // Probe dual-stack first: Pingora binds later, and a host without IPv6 must fall back.
     match bind_dual_stack_tcp((Ipv6Addr::UNSPECIFIED, 443).into()) {
         Ok(_probe) => {
             let mut options = TcpSocketOptions::default();
             options.ipv6_only = Some(false);
-            http_service.add_tls_with_settings("[::]:443", Some(options), tls_settings()?);
+            http_service.add_tcp_with_settings("[::]:443", options);
             tracing::info!("Proxy listening on [::]:443 (dual-stack)");
         }
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -242,7 +264,7 @@ async fn run_server() -> anyhow::Result<()> {
         }
         Err(e) => {
             tracing::warn!("Dual-stack bind failed ({e}), falling back to 0.0.0.0:443");
-            http_service.add_tls_with_settings("0.0.0.0:443", None, tls_settings()?);
+            http_service.add_tcp("0.0.0.0:443");
         }
     }
     let redirect_listener = match bind_dual_stack_tcp((Ipv6Addr::UNSPECIFIED, 80).into()) {
@@ -357,6 +379,47 @@ fn bind_dual_stack_tcp(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListe
     socket.bind(&addr.into())?;
     socket.listen(1024)?;
     tokio::net::TcpListener::from_std(socket.into())
+}
+
+/// Terminates downstream TLS via Pingora's `Acceptor::from_server_config`, so
+/// `ignore_client_order` can be set directly on the `rustls::ServerConfig`.
+struct TlsProxyApp<A> {
+    acceptor: TlsAcceptor,
+    inner: Arc<A>,
+}
+
+#[async_trait::async_trait]
+impl<A: pingora_core::apps::ServerApp + Send + Sync + 'static> pingora_core::apps::ServerApp
+    for TlsProxyApp<A>
+{
+    async fn process_new(
+        self: &Arc<Self>,
+        session: pingora_core::protocols::Stream,
+        shutdown: &pingora_core::server::ShutdownWatch,
+    ) -> Option<pingora_core::protocols::Stream> {
+        let Ok(l4) = session
+            .into_any()
+            .downcast::<pingora_core::protocols::l4::stream::Stream>()
+        else {
+            return None;
+        };
+        match tokio::time::timeout(Duration::from_secs(60), self.acceptor.tls_handshake(*l4)).await
+        {
+            Ok(Ok(tls)) => self.inner.process_new(Box::new(tls), shutdown).await,
+            Ok(Err(e)) => {
+                tracing::debug!("Downstream TLS handshake error: {e}");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("Downstream TLS handshake timeout");
+                None
+            }
+        }
+    }
+
+    async fn cleanup(&self) {
+        self.inner.cleanup().await;
+    }
 }
 
 #[derive(Clone, Copy)]

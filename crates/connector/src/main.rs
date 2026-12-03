@@ -101,11 +101,21 @@ async fn cmd_run() -> Result<()> {
         )
         .init();
 
-    rustls::crypto::ring::default_provider()
+    let prefer_chacha = x2rp_proto::tls::prefers_chacha20();
+    x2rp_proto::tls::crypto_provider(prefer_chacha)
         .install_default()
         .expect("Failed to install Rustls crypto provider");
 
     info!("x2rp connector starting");
+    info!(
+        "TLS cipher preference: {} (CPU AES hardware: {})",
+        if prefer_chacha {
+            "ChaCha20-Poly1305"
+        } else {
+            "AES-128-GCM"
+        },
+        !prefer_chacha
+    );
     let config = load_config()?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut sigterm = signal(SignalKind::terminate())?;

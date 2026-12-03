@@ -512,7 +512,7 @@ mod tests {
     fn reload_swaps_the_certificate_and_keeps_it_on_a_bad_file() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = x2rp_proto::tls::crypto_provider(false).install_default();
         let dir = tempfile::tempdir().expect("tempdir");
         let (cert, key) = (
             dir.path().join("fullchain.pem"),

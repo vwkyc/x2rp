@@ -223,7 +223,7 @@ mod tests {
     /// ConnectOk and the splice.
     #[tokio::test]
     async fn quic_stream_splices_to_backend() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = x2rp_proto::tls::crypto_provider(false).install_default();
 
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

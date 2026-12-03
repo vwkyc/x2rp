@@ -1107,7 +1107,7 @@ mod tests {
         quinn::Connection,
         (quinn::Endpoint, quinn::Endpoint),
     ) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = x2rp_proto::tls::crypto_provider(false).install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
         let cert_der = cert.cert.der().clone();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
