@@ -43,7 +43,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 socket2 = "0.6"
 ipnet = "2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { workspace = true }
 x2rp-proto = { path = "../proto" }
 
 [dev-dependencies]

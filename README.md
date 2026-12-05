@@ -212,7 +212,7 @@ on the private host. The token is shown once. The command installs the
 connector version matching the server:
 
 ```sh
-curl -fsSL https://github.com/vwkyc/x2rp/releases/download/v1.2.2/install-connector.sh | sudo bash -s -- --server https://x2rp.example.com --token '<token>'
+curl -fsSL https://github.com/vwkyc/x2rp/releases/download/v1.2.3/install-connector.sh | sudo bash -s -- --server https://x2rp.example.com --token '<token>'
 ```
 
 Keep connectors on the server's version. After upgrading the server, run the
@@ -275,9 +275,8 @@ edge, routing and connection pooling;
 the async runtime and admin API; [Rustls](https://github.com/rustls/rustls)
 and [ring](https://github.com/briansmith/ring) for TLS and its cryptography;
 [instant-acme](https://github.com/djc/instant-acme) for ACME certificate
-issuance; and Microsoft's [mimalloc](https://github.com/microsoft/mimalloc),
-via [mimalloc_rust](https://github.com/purpleprotocol/mimalloc_rust), as the
-global allocator.
+issuance; and Microsoft's [mimalloc](https://github.com/microsoft/mimalloc) as
+the global allocator.
 
 ## License
 

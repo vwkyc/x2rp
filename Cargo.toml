@@ -3,8 +3,11 @@ members = ["crates/server", "crates/connector", "crates/proto"]
 resolver = "2"
 
 [workspace.package]
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
+
+[workspace.dependencies]
+mimalloc = { git = "https://github.com/microsoft/mimalloc", tag = "v3.7.2", default-features = false, features = ["secure_basic", "no_thp"] }
 
 [profile.release]
 lto = "fat"

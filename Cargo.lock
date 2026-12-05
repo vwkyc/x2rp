@@ -1334,15 +1334,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libmimalloc-sys"
-version = "0.1.49"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "libz-ng-sys"
 version = "1.1.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1429,11 +1420,20 @@ dependencies = [
 
 [[package]]
 name = "mimalloc"
-version = "0.1.52"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+version = "3.7.2"
+source = "git+https://github.com/microsoft/mimalloc?tag=v3.7.2#d152301e379fd5040408a9a1f60b4b0db9811ab4"
 dependencies = [
- "libmimalloc-sys",
+ "mimalloc-sys",
+ "rustversion",
+]
+
+[[package]]
+name = "mimalloc-sys"
+version = "3.7.2"
+source = "git+https://github.com/microsoft/mimalloc?tag=v3.7.2#d152301e379fd5040408a9a1f60b4b0db9811ab4"
+dependencies = [
+ "cc",
+ "rustversion",
 ]
 
 [[package]]
@@ -3313,7 +3313,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "x2rp"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3354,7 +3354,7 @@ dependencies = [
 
 [[package]]
 name = "x2rp-connector"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3375,7 +3375,7 @@ dependencies = [
 
 [[package]]
 name = "x2rp-proto"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "bytes",
  "chacha20",
