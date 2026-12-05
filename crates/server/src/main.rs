@@ -173,7 +173,7 @@ async fn run_server() -> anyhow::Result<()> {
 
     let (admin_stop_tx, mut admin_stop_rx) = tokio::sync::watch::channel(false);
     let admin_addr = SocketAddr::from(([127, 0, 0, 1], x2rp::proxy::ADMIN_API_PORT));
-    let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
+    let admin_listener = bind_admin_listener(admin_addr).await?;
     tracing::info!("Admin API listening on {admin_addr}");
     let admin_handle = tokio::spawn(async move {
         if let Err(e) = axum::serve(admin_listener, admin_app)
@@ -368,6 +368,19 @@ async fn run_server() -> anyhow::Result<()> {
         anyhow::bail!("Pingora proxy exited unexpectedly");
     }
     Ok(())
+}
+
+/// Loopback admin and WSS connector listener with `TCP_NODELAY` on accepted sockets.
+/// Without it, pipelined WSS `Connect` + `Data` frames stall on Nagle + Linux's 40 ms
+/// delayed ACK over loopback at low concurrency.
+async fn bind_admin_listener(
+    addr: SocketAddr,
+) -> std::io::Result<impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = SocketAddr>> {
+    use axum::serve::ListenerExt;
+
+    Ok(tokio::net::TcpListener::bind(addr).await?.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    }))
 }
 
 /// `[::]:port` accepting IPv4-mapped peers too.
@@ -664,5 +677,25 @@ mod tests {
                 String::from_utf8(build_http_redirect_response(bad, "example.com", ip)).unwrap();
             assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{resp}");
         }
+    }
+
+    #[tokio::test]
+    async fn admin_listener_sets_tcp_nodelay() {
+        use axum::serve::Listener;
+
+        let mut listener = bind_admin_listener("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let client =
+            tokio::spawn(
+                async move { tokio::net::TcpStream::connect(addr).await.expect("connect") },
+            );
+        let (accepted, _) = listener.accept().await;
+        let _client = client.await.expect("join");
+        assert!(
+            accepted.nodelay().expect("nodelay"),
+            "admin/WSS listener must enable TCP_NODELAY"
+        );
     }
 }

@@ -106,7 +106,7 @@ async fn cmd_run() -> Result<()> {
         .install_default()
         .expect("Failed to install Rustls crypto provider");
 
-    info!("x2rp connector starting");
+    info!("Starting x2rp-connector {}", env!("CARGO_PKG_VERSION"));
     info!(
         "TLS cipher preference: {} (CPU AES hardware: {})",
         if prefer_chacha {
