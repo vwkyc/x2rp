@@ -4,6 +4,7 @@
 [advisories]
 ignore = []
 # Deliberately not ignored: RUSTSEC-2024-0388 (derivative), RUSTSEC-2024-0449
-# (unsafe-libyaml) and RUSTSEC-2025-0134 (rustls-pemfile) are unmaintained-status
-# warnings via pingora. They never fail the audit and staying visible keeps them
-# from being forgotten when upstream replaces them.
+# (unsafe-libyaml), RUSTSEC-2025-0134 (rustls-pemfile), and RUSTSEC-2026-0543
+# (chrono, also used directly by x2rp) are unmaintained-status warnings via
+# pingora. They never fail the audit and staying visible keeps them from being
+# forgotten when upstream replaces them.
