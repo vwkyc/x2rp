@@ -211,12 +211,8 @@ else gets `403`. A route whose connector is offline returns `503`.
 ## Connectors
 
 Create one under **Connectors → New connector** and run the generated command
-on the private host. The token is shown once. The command installs the
-connector version matching the server:
-
-```sh
-curl -fsSL https://github.com/vwkyc/x2rp/releases/download/v1.3.0/install-connector.sh | sudo bash -s -- --server https://x2rp.example.com --token '<token>'
-```
+on the private host. The token is shown once, and the generated command
+installs the connector version matching the server.
 
 Keep connectors on the server's version. After upgrading the server, run the
 installer with no arguments to upgrade a connector in place:
