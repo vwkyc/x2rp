@@ -138,7 +138,7 @@ pub async fn update_connector(
     if !verify_admin(&state, &headers).await {
         return Err(http::StatusCode::UNAUTHORIZED);
     }
-    let (changed, connector) = {
+    let connector = {
         let mut s = state.state.write().await;
         let connector = s
             .connectors
@@ -153,12 +153,11 @@ pub async fn update_connector(
                 tracing::warn!("Failed to persist force_wss for {id}: {e}; applies until restart");
             }
             tracing::info!("Connector {} force_wss set to {}", id, req.force_wss);
+            // Kick while holding the write lock so a concurrent reconnect cannot race registration.
+            state.proxy_ctx.connectors.unregister(&id);
         }
-        (changed, snapshot)
+        snapshot
     };
-    if changed {
-        state.proxy_ctx.connectors.unregister(&id);
-    }
 
     Ok(Json(connector_detail(&connector, &state)))
 }
@@ -217,8 +216,7 @@ pub async fn delete_connector(
         tracing::error!("Failed to save connector deletion {}: {}", id, e);
         return Err(http::StatusCode::INTERNAL_SERVER_ERROR);
     }
-    drop(s);
-    // Only after the save: a failed delete must not leave the connector cut off.
+    // Revoke while holding the write lock so a concurrent handshake cannot register a deleted connector.
     state.proxy_ctx.connectors.unregister(&id);
     Ok(http::StatusCode::NO_CONTENT)
 }
@@ -248,9 +246,7 @@ pub async fn regenerate_connector_token(
         return Err(http::StatusCode::INTERNAL_SERVER_ERROR);
     }
     let install_command = build_install_command(&s.domain, &token);
-    drop(s);
-
-    // The old token's session must not outlive it.
+    // Revoke while holding the write lock so a concurrent handshake cannot register the old token.
     state.proxy_ctx.connectors.unregister(&id);
     Ok(Json(CreateConnectorResponse { install_command }))
 }

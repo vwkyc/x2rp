@@ -1,7 +1,6 @@
 //! Connector sessions over WebSocket: one TCP connection carries every tunnel, so
 //! a slow tunnel can hold up the rest. The fallback; QUIC is preferred.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
@@ -21,8 +20,8 @@ use x2rp_proto::{
 };
 
 use crate::api::GlobalState;
-use crate::connector_manager::{ConnectorManager, Link};
-use crate::transport::set_last_seen;
+use crate::connector_manager::Link;
+use crate::transport::{RegisterRelayError, register_relay_session, set_last_seen};
 
 /// WebSocket upgrade for a connector, authenticated by its bearer token.
 pub async fn connector_connect(
@@ -30,21 +29,21 @@ pub async fn connector_connect(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let connector_id = match crate::api::bearer_token(&headers) {
-        Some(token) => {
-            let s = state.state.read().await;
-            if !s.initialized {
-                return (StatusCode::SERVICE_UNAVAILABLE, "Not initialized").into_response();
-            }
-            crate::api::connector_from_token(&s, token).map(|c| c.id.clone())
+    let Some(token) = crate::api::bearer_token(&headers).map(str::to_string) else {
+        return (StatusCode::UNAUTHORIZED, "Invalid token").into_response();
+    };
+    let connector_id = {
+        let s = state.state.read().await;
+        if !s.initialized {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Not initialized").into_response();
         }
-        None => None,
+        crate::api::connector_from_token(&s, &token).map(|c| c.id.clone())
     };
     let Some(connector_id) = connector_id else {
         return (StatusCode::UNAUTHORIZED, "Invalid token").into_response();
     };
     // Unlike QUIC (pre-auth UDP), this handler is already behind edge rate limits and
-    // bearer-token auth; `try_register` enforces the session cap atomically.
+    // bearer-token auth; `register_relay_session` re-checks the token and cap atomically.
     if !state
         .proxy_ctx
         .connectors
@@ -60,22 +59,29 @@ pub async fn connector_connect(
         .max_message_size(MAX_MESSAGE_BODY_LEN)
         .max_frame_size(MAX_MESSAGE_BODY_LEN)
         .on_upgrade(move |socket| async move {
-            run_session(socket, connector_id, state).await;
+            run_session(socket, token, state).await;
         })
 }
 
-async fn run_session(socket: WebSocket, connector_id: String, state: GlobalState) {
+async fn run_session(socket: WebSocket, token: String, state: GlobalState) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel(CONNECTOR_CHANNEL_CAPACITY);
-    let manager = Arc::new(ConnectorManager::new(connector_id.clone(), Link::Wss(tx)));
-    // Armed before `register`: a kick landing before the writer polls is not lost.
-    let shutdown = manager.shutdown_notify().notified_owned();
     let registry = &state.proxy_ctx.connectors;
-    if !registry.try_register(manager.clone(), MAX_CONNECTOR_SESSIONS) {
-        warn!("WebSocket connector {connector_id} rejected: session limit reached");
-        let _ = sink.close().await;
-        return;
-    }
+    let (connector_id, manager, shutdown) =
+        match register_relay_session(&state, &token, false, || Link::Wss(tx)).await {
+            Ok(registered) => registered,
+            Err(RegisterRelayError::InvalidToken) => {
+                warn!("WebSocket connector token invalidated during upgrade");
+                let _ = sink.close().await;
+                return;
+            }
+            Err(RegisterRelayError::WssOnly(_)) => unreachable!(),
+            Err(RegisterRelayError::SessionLimit(id)) => {
+                warn!("WebSocket connector {id} rejected: session limit reached");
+                let _ = sink.close().await;
+                return;
+            }
+        };
     set_last_seen(&state, &connector_id).await;
     info!("Connector {connector_id} connected via WebSocket");
 

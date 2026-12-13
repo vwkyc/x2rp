@@ -13,10 +13,9 @@ use x2rp_proto::obfs::ObfuscatedSocket;
 use x2rp_proto::{ALPN, MAX_CONNECTOR_SESSIONS, Message, read_frame};
 
 use crate::api::GlobalState;
-use crate::connector_manager::{ConnectorManager, Link};
-use crate::transport::set_last_seen;
+use crate::connector_manager::Link;
+use crate::transport::{RegisterRelayError, register_relay_session, set_last_seen};
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cap in-flight unauthenticated QUIC handshakes so UDP floods cannot spawn unbounded tasks.
 const MAX_CONCURRENT_HANDSHAKES: usize = MAX_CONNECTOR_SESSIONS * 2;
@@ -33,11 +32,15 @@ pub fn create_quic_endpoint(
     certs: Arc<crate::tls::CertStore>,
     obfuscation_secret: [u8; 32],
 ) -> std::io::Result<Endpoint> {
-    let mut tls = rustls::ServerConfig::builder()
+    let prefer_chacha = x2rp_proto::tls::prefers_chacha20();
+    let provider = Arc::new(x2rp_proto::tls::crypto_provider(prefer_chacha));
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(std::io::Error::other)?
         .with_no_client_auth()
         .with_cert_resolver(certs);
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    tls.ignore_client_order = x2rp_proto::tls::prefers_chacha20();
+    tls.ignore_client_order = prefer_chacha;
     let crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(std::io::Error::other)?;
     let mut server_config = ServerConfig::with_crypto(Arc::new(crypto));
@@ -73,13 +76,14 @@ pub async fn quic_accept_loop(endpoint: Endpoint, state: GlobalState) {
     while let Some(incoming) = endpoint.accept().await {
         let remote = incoming.remote_address();
         let Ok(handshake_permit) = handshakes.clone().try_acquire_owned() else {
-            debug!("QUIC handshake cap reached; dropping incoming from {remote}");
-            incoming.refuse();
+            debug!("QUIC handshake cap reached; ignoring incoming from {remote}");
+            incoming.ignore();
             continue;
         };
         let state = state.clone();
         tokio::spawn(async move {
-            let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+            let auth_deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
+            let connection = match tokio::time::timeout_at(auth_deadline, incoming).await {
                 Ok(Ok(conn)) => conn,
                 Ok(Err(e)) => {
                     debug!("QUIC handshake from {remote} failed: {e}");
@@ -90,7 +94,7 @@ pub async fn quic_accept_loop(endpoint: Endpoint, state: GlobalState) {
                     return;
                 }
             };
-            if let Err(e) = run_session(connection, state, handshake_permit).await {
+            if let Err(e) = run_session(connection, state, handshake_permit, auth_deadline).await {
                 warn!("QUIC connector session from {remote}: {e}");
             }
         });
@@ -101,6 +105,7 @@ async fn run_session(
     connection: quinn::Connection,
     state: GlobalState,
     handshake_permit: tokio::sync::OwnedSemaphorePermit,
+    auth_deadline: tokio::time::Instant,
 ) -> Result<(), BoxError> {
     let auth = async {
         let (_, mut control) = connection.accept_bi().await?;
@@ -109,30 +114,28 @@ async fn run_session(
             _ => Err("first frame was not Auth".into()),
         }
     };
-    let token = tokio::time::timeout(AUTH_TIMEOUT, auth)
+    let token = tokio::time::timeout_at(auth_deadline, auth)
         .await
         .map_err(|_| "auth timed out")??;
     drop(handshake_permit);
-    let connector = crate::api::connector_from_token(&*state.state.read().await, &token)
-        .map(|c| (c.id.clone(), c.force_wss));
-    let Some((connector_id, force_wss)) = connector else {
-        connection.close(UNAUTHORIZED, b"unauthorized");
-        return Err("invalid token".into());
-    };
-    if force_wss {
-        connection.close(0u32.into(), b"wss_only");
-        return Err(format!("connector {connector_id}: WebSocket-only mode enabled").into());
-    }
-
-    let manager = Arc::new(ConnectorManager::new(
-        connector_id.clone(),
-        Link::Quic(connection.clone()),
-    ));
+    let (connector_id, manager, _shutdown) =
+        match register_relay_session(&state, &token, true, || Link::Quic(connection.clone())).await
+        {
+            Ok(registered) => registered,
+            Err(RegisterRelayError::InvalidToken) => {
+                connection.close(UNAUTHORIZED, b"unauthorized");
+                return Err("invalid token".into());
+            }
+            Err(RegisterRelayError::WssOnly(id)) => {
+                connection.close(0u32.into(), b"wss_only");
+                return Err(format!("connector {id}: WebSocket-only mode enabled").into());
+            }
+            Err(RegisterRelayError::SessionLimit(id)) => {
+                connection.close(0u32.into(), b"overloaded");
+                return Err(format!("connector {id}: session limit reached").into());
+            }
+        };
     let registry = &state.proxy_ctx.connectors;
-    if !registry.try_register(manager.clone(), MAX_CONNECTOR_SESSIONS) {
-        connection.close(0u32.into(), b"overloaded");
-        return Err(format!("connector {connector_id}: session limit reached").into());
-    }
     set_last_seen(&state, &connector_id).await;
     info!(
         "Connector {connector_id} connected via QUIC from {}",

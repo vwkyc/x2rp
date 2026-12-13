@@ -87,15 +87,11 @@ async fn connect_with(
 ) -> io::Result<QuicSession> {
     let secret = x2rp_proto::obfs::decode_secret_hex(&config.obfuscation_secret)
         .ok_or_else(|| io::Error::other("invalid obfuscation secret"))?;
-    let (server_name, _) = config.host_port()?;
-    connect_any(config, |addr| {
-        connect_to_addr(
-            addr,
-            &server_name,
-            &config.token,
-            secret,
-            client_config.clone(),
-        )
+    connect_any(config, |server_name, addr| {
+        let server_name = server_name.to_string();
+        let token = config.token.clone();
+        let client_config = client_config.clone();
+        async move { connect_to_addr(addr, &server_name, &token, secret, client_config).await }
     })
     .await
 }
@@ -223,7 +219,7 @@ mod tests {
     /// ConnectOk and the splice.
     #[tokio::test]
     async fn quic_stream_splices_to_backend() {
-        let _ = x2rp_proto::tls::crypto_provider(false).install_default();
+        let provider = Arc::new(x2rp_proto::tls::crypto_provider(false));
 
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -245,7 +241,9 @@ mod tests {
         let cert_der = certified.cert.der().clone();
         let key_der =
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
-        let mut tls_config = rustls::ServerConfig::builder()
+        let mut tls_config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls versions")
             .with_no_client_auth()
             .with_single_cert(vec![cert_der.clone()], key_der.into())
             .expect("tls");
@@ -298,7 +296,9 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert_der).expect("trust cert");
-        let tls = rustls::ClientConfig::builder()
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         let config = TransportConfig {

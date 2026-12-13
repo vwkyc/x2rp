@@ -137,7 +137,7 @@ pub fn random_hex<const N: usize>() -> String {
 }
 
 pub fn hash_token(token: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, token.as_bytes());
     x2rp_proto::encode_hex(digest.as_ref())
 }
 

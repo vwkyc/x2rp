@@ -12,15 +12,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use x2rp_proto::{
-    MAX_ACTIVE_STREAMS, Message, STREAM_RECV_WINDOW, SendCredit, TUNNEL_READ_CHUNK,
-    WINDOW_UPDATE_THRESHOLD,
+    MAX_ACTIVE_STREAMS, Message, STREAM_QUEUE_CAPACITY, STREAM_RECV_WINDOW, SendCredit,
+    TUNNEL_READ_CHUNK, WINDOW_UPDATE_THRESHOLD,
 };
 
 use crate::transport::connect_backend;
-
-/// Per-stream message cap: prevents tiny-chunk floods from accumulating unbounded
-/// queue nodes inside a single `STREAM_RECV_WINDOW`.
-const STREAM_QUEUE_CAPACITY: usize = 4096;
 
 struct StreamState {
     /// Upload bytes for the backend. `None` after the server's request-side `Close`

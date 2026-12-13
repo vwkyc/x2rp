@@ -14,3 +14,21 @@ pub mod security_headers;
 pub mod static_files;
 pub mod tls;
 pub mod transport;
+
+/// True when `host` is the configured apex `domain` or a single-label subdomain
+/// (`*.domain`), compared ASCII case-insensitively.
+pub fn is_apex_or_single_subdomain(host: &str, domain: &str) -> bool {
+    if domain.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case(domain) {
+        return true;
+    }
+    let Some(prefix_len) = host.len().checked_sub(domain.len() + 1) else {
+        return false;
+    };
+    prefix_len > 0
+        && host.as_bytes()[prefix_len] == b'.'
+        && host[prefix_len + 1..].eq_ignore_ascii_case(domain)
+        && !host[..prefix_len].contains('.')
+}

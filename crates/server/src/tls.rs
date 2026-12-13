@@ -36,12 +36,10 @@ fn dns01_record_name(identifier: &Identifier, fallback_domain: &str) -> String {
     }
 }
 
-/// Days until the leaf certificate expires; `None` if it is missing, unreadable,
+/// Days until the leaf certificate expires; `None` if it does not parse
 /// or does not cover both `domain` and `*.domain`.
-fn days_until_expiry_for_domain(domain: &str) -> Option<i64> {
-    let pem_bytes = std::fs::read(CERT_FILE).ok()?;
-    let (_, pem) = x509_parser::pem::parse_x509_pem(&pem_bytes).ok()?;
-    let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).ok()?;
+fn days_until_expiry_for_domain(leaf_der: &[u8], domain: &str) -> Option<i64> {
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf_der).ok()?;
     let wildcard = format!("*.{domain}");
     let (mut has_apex, mut has_wildcard) = (false, false);
     if let Ok(Some(san)) = cert.subject_alternative_name() {
@@ -73,14 +71,16 @@ impl CertManager {
     /// mismatched, does not cover `domain` + `*.domain`, or expires within
     /// [`RENEWAL_THRESHOLD_DAYS`]. `Ok(true)` when it did.
     pub async fn ensure_certs(&self) -> anyhow::Result<bool> {
-        let key_ok = load_certified_key(Path::new(CERT_FILE), Path::new(KEY_FILE)).is_ok();
-        match days_until_expiry_for_domain(&self.domain) {
-            Some(days) if days >= RENEWAL_THRESHOLD_DAYS && key_ok => {
+        let days = load_certified_key(Path::new(CERT_FILE), Path::new(KEY_FILE))
+            .ok()
+            .and_then(|ck| days_until_expiry_for_domain(ck.cert.first()?.as_ref(), &self.domain));
+        match days {
+            Some(days) if days >= RENEWAL_THRESHOLD_DAYS => {
                 tracing::info!("TLS certificate valid ({days} days until expiry)");
                 return Ok(false);
             }
-            Some(_) if key_ok => tracing::info!("TLS certificate expiring soon, renewing..."),
-            _ => tracing::info!(
+            Some(_) => tracing::info!("TLS certificate expiring soon, renewing..."),
+            None => tracing::info!(
                 "No valid TLS certificate/key for {}, obtaining from Let's Encrypt...",
                 self.domain
             ),
@@ -448,19 +448,7 @@ impl CertStore {
     /// True when `sni` is the configured apex domain or a single-label subdomain
     /// covered by the `*.domain` wildcard certificate.
     fn allows_sni(&self, sni: &str) -> bool {
-        if self.allowed_domain.is_empty() {
-            return false;
-        }
-        if sni.eq_ignore_ascii_case(&self.allowed_domain) {
-            return true;
-        }
-        let Some(prefix_len) = sni.len().checked_sub(self.allowed_domain.len() + 1) else {
-            return false;
-        };
-        prefix_len > 0
-            && sni.as_bytes()[prefix_len] == b'.'
-            && sni[prefix_len + 1..].eq_ignore_ascii_case(&self.allowed_domain)
-            && !sni[..prefix_len].contains('.')
+        crate::is_apex_or_single_subdomain(sni, &self.allowed_domain)
     }
 }
 

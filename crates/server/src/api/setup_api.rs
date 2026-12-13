@@ -41,7 +41,7 @@ pub async fn post_setup(
         .cf_api_token
         .as_deref()
         .map(str::trim)
-        .filter(|t| !t.is_empty())
+        .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
         .ok_or_else(|| {
             tracing::warn!("Cloudflare API token is required during setup");
             StatusCode::BAD_REQUEST
@@ -102,16 +102,18 @@ mod tests {
     async fn post_setup_requires_cf_token_and_rolls_back_on_save_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = uninitialized_state(dir.path().join("state.json"));
-        let empty_token = post_setup(
-            State(state.clone()),
-            Json(SetupRequest {
-                domain: "example.com".into(),
-                admin_password: "a-very-strong-password".into(),
-                cf_api_token: Some("   ".into()),
-            }),
-        )
-        .await;
-        assert_eq!(empty_token, Err(StatusCode::BAD_REQUEST));
+        for bad_token in ["   ", "bad\rtoken", "bad\ntoken"] {
+            let res = post_setup(
+                State(state.clone()),
+                Json(SetupRequest {
+                    domain: "example.com".into(),
+                    admin_password: "a-very-strong-password".into(),
+                    cf_api_token: Some(bad_token.into()),
+                }),
+            )
+            .await;
+            assert_eq!(res, Err(StatusCode::BAD_REQUEST));
+        }
 
         // Point state_file at a directory so `save()` fails cleanly and must roll back.
         let unwritable = uninitialized_state(dir.path().to_path_buf());

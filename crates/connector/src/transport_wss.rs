@@ -7,24 +7,23 @@ use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Message as WsMessage, protocol::WebSocketConfig};
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 use x2rp_proto::{
     CONNECTOR_CHANNEL_CAPACITY, HEARTBEAT_READ_TIMEOUT_SECS, MAX_MESSAGE_BODY_LEN, Message,
 };
 
 use crate::session_manager::SessionManager;
-use crate::transport::{TransportConfig, connect_any};
+use crate::transport::{TlsStream, TransportConfig, connect_any, connect_tls};
 
 const WSS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WSS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WSS_WRITE_TIMEOUT: Duration = Duration::from_secs(HEARTBEAT_READ_TIMEOUT_SECS);
 const WSS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
-type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type WsStream = WebSocketStream<TlsStream>;
 
 pub(crate) struct WssSession {
     ws_sink: SplitSink<WsStream, WsMessage>,
@@ -48,26 +47,25 @@ pub(crate) async fn connect(
             .map_err(io::Error::other)?,
     );
 
-    let (ws_stream, _response) = connect_any(config, |addr| {
+    let (ws_stream, _response) = connect_any(config, |host, addr| {
         let request = request.clone();
         let tls_config = Arc::clone(tls_config);
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid SNI {host}: {e}"),
+            )
+        });
         async move {
-            let stream = tokio::time::timeout(WSS_CONNECT_TIMEOUT, TcpStream::connect(addr))
-                .await
-                .map_err(|_| timed_out("WSS TCP connect"))??;
-            stream.set_nodelay(true)?;
+            let tls_stream =
+                connect_tls(addr, server_name?, &tls_config, WSS_CONNECT_TIMEOUT).await?;
             let ws_config = WebSocketConfig::default()
                 .max_write_buffer_size(MAX_MESSAGE_BODY_LEN * 2)
                 .max_message_size(Some(MAX_MESSAGE_BODY_LEN))
                 .max_frame_size(Some(MAX_MESSAGE_BODY_LEN));
             tokio::time::timeout(
                 WSS_HANDSHAKE_TIMEOUT,
-                client_async_tls_with_config(
-                    request,
-                    stream,
-                    Some(ws_config),
-                    Some(Connector::Rustls(tls_config)),
-                ),
+                client_async_with_config(request, tls_stream, Some(ws_config)),
             )
             .await
             .map_err(|_| timed_out("WSS handshake"))?

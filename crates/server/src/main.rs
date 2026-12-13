@@ -75,7 +75,7 @@ async fn run_server() -> anyhow::Result<()> {
         if prefer_chacha {
             "ChaCha20-Poly1305 (server order)"
         } else {
-            "AES-128-GCM (client order)"
+            "AES-256-GCM (client order)"
         },
         !prefer_chacha
     );
@@ -185,14 +185,17 @@ async fn run_server() -> anyhow::Result<()> {
             tracing::error!("Admin server error: {e}");
         }
     });
+    let stop_admin = || async move {
+        let _ = admin_stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), admin_handle).await;
+    };
 
     let s = state.read().await;
     if !s.initialized || s.domain.is_empty() {
         tracing::warn!("Not initialized: run install.sh");
         drop(s);
         let _ = shutdown_rx.wait_for(|v| v.is_some()).await;
-        let _ = admin_stop_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(3), admin_handle).await;
+        stop_admin().await;
         return Ok(());
     }
     let domain = s.domain.clone();
@@ -219,10 +222,11 @@ async fn run_server() -> anyhow::Result<()> {
     // Shared by the HTTPS and QUIC listeners; a renewal swaps it in place.
     let certs = tls::CertStore::load(tls::CERT_FILE, tls::KEY_FILE, &domain)
         .map_err(|e| e.context("TLS certificate could not be loaded"))?;
-    let mut tls_cfg = rustls::ServerConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS12,
-        &rustls::version::TLS13,
-    ])
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        x2rp_proto::tls::crypto_provider(prefer_chacha),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+    .map_err(|e| anyhow::anyhow!("TLS config error: {e}"))?
     .with_no_client_auth()
     .with_cert_resolver(certs.clone());
     tls_cfg.ignore_client_order = prefer_chacha;
@@ -281,8 +285,7 @@ async fn run_server() -> anyhow::Result<()> {
     tracing::info!("Admin UI: https://x2rp.{domain}");
 
     if shutdown_rx.borrow().is_some() {
-        let _ = admin_stop_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(3), admin_handle).await;
+        stop_admin().await;
         return Ok(());
     }
 
@@ -362,8 +365,7 @@ async fn run_server() -> anyhow::Result<()> {
         endpoint.close(0u32.into(), b"shutdown");
         let _ = tokio::time::timeout(Duration::from_millis(250), endpoint.wait_idle()).await;
     }
-    let _ = admin_stop_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(3), admin_handle).await;
+    stop_admin().await;
     if unexpected_exit {
         anyhow::bail!("Pingora proxy exited unexpectedly");
     }
@@ -473,12 +475,8 @@ async fn shutdown_signal() -> StopKind {
 /// domains cannot turn the redirect into an open redirect.
 fn redirect_host(raw: &str, domain: &str) -> Option<String> {
     let host = parse_host_header(raw)?.to_ascii_lowercase();
-    let ours = host == domain
-        || host
-            .strip_suffix(domain)
-            .and_then(|p| p.strip_suffix('.'))
-            .is_some_and(|label| !label.is_empty() && !label.contains('.'));
-    (ours && api::is_valid_domain(&host)).then_some(host)
+    (x2rp::is_apex_or_single_subdomain(&host, domain) && api::is_valid_domain(&host))
+        .then_some(host)
 }
 
 /// Bounded HTTP/1.1 :80 → HTTPS :443 redirect server.

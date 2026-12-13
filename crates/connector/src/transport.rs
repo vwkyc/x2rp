@@ -15,6 +15,25 @@ const SERVER_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 const SETTINGS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SETTINGS_RESPONSE_BYTES: usize = 16 * 1024;
 
+pub(crate) type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+/// Connect TCP + TLS (with `TCP_NODELAY`) to a resolved `addr` under `timeout`.
+pub(crate) async fn connect_tls(
+    addr: SocketAddr,
+    server_name: rustls::pki_types::ServerName<'static>,
+    tls_config: &Arc<rustls::ClientConfig>,
+    timeout: Duration,
+) -> io::Result<TlsStream> {
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls_config));
+    tokio::time::timeout(timeout, async {
+        let tcp = TcpStream::connect(addr).await?;
+        let _ = tcp.set_nodelay(true);
+        connector.connect(server_name, tcp).await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS connect timed out"))?
+}
+
 pub(crate) struct TransportConfig {
     /// `https://host[:port]`, already normalized.
     pub server: String,
@@ -48,7 +67,7 @@ pub(crate) async fn connect_any<T, F, Fut>(
     mut attempt: F,
 ) -> io::Result<T>
 where
-    F: FnMut(SocketAddr) -> Fut,
+    F: FnMut(&str, SocketAddr) -> Fut,
     Fut: Future<Output = io::Result<T>>,
 {
     let (host, port) = config.host_port()?;
@@ -65,7 +84,7 @@ where
     })??;
     let mut last_error = io::Error::other(format!("Could not resolve {host}"));
     for addr in addrs {
-        match attempt(addr).await {
+        match attempt(&host, addr).await {
             Ok(value) => return Ok(value),
             Err(err) => {
                 tracing::debug!("Transport connect attempt to {addr} failed: {err}");
@@ -108,22 +127,13 @@ pub(crate) async fn https_get(
         "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
         config.token
     );
-    let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls_config));
 
     tokio::time::timeout(SETTINGS_TIMEOUT, async {
-        let mut tls = connect_any(config, |addr| {
-            let (connector, server_name) = (connector.clone(), server_name.clone());
+        let mut tls = connect_any(config, |_, addr| {
+            let server_name = server_name.clone();
             async move {
                 // Per-address connect cap so a blackholed IPv6 falls back to IPv4 within SETTINGS_TIMEOUT.
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    let tcp = TcpStream::connect(addr).await?;
-                    let _ = tcp.set_nodelay(true);
-                    connector.connect(server_name, tcp).await
-                })
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "settings connect timed out")
-                })?
+                connect_tls(addr, server_name, tls_config, Duration::from_secs(2)).await
             }
         })
         .await?;
@@ -150,35 +160,63 @@ fn bad_http(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
-fn parse_http1_response(raw: &[u8]) -> io::Result<(u16, Vec<u8>)> {
-    let end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| bad_http("incomplete HTTP"))?;
-    let head = std::str::from_utf8(&raw[..end]).map_err(|_| bad_http("invalid HTTP headers"))?;
-    let mut lines = head.split("\r\n");
-    let mut parts = lines.next().unwrap_or_default().split(' ');
-    if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
-        return Err(bad_http("unsupported HTTP version"));
-    }
-    let status: u16 = parts
-        .next()
-        .unwrap_or_default()
-        .parse()
-        .map_err(|_| bad_http("bad HTTP status"))?;
-
-    let (mut chunked, mut content_length) = (false, None);
-    for (name, val) in lines.filter_map(|l| l.split_once(':')) {
-        if name.eq_ignore_ascii_case("transfer-encoding")
-            && val.to_ascii_lowercase().contains("chunked")
-        {
-            chunked = true;
-        } else if name.eq_ignore_ascii_case("content-length") {
-            content_length = val.trim().parse::<usize>().ok();
+fn parse_http1_response(mut raw: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    const MAX_INTERIM_RESPONSES: usize = 8;
+    let mut interims = 0usize;
+    let (status, chunked, content_length, body) = loop {
+        let end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| bad_http("incomplete HTTP"))?;
+        let head =
+            std::str::from_utf8(&raw[..end]).map_err(|_| bad_http("invalid HTTP headers"))?;
+        let mut lines = head.split("\r\n");
+        let mut parts = lines.next().unwrap_or_default().split(' ');
+        if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
+            return Err(bad_http("unsupported HTTP version"));
         }
+        let status: u16 = parts
+            .next()
+            .unwrap_or_default()
+            .parse()
+            .map_err(|_| bad_http("bad HTTP status"))?;
+
+        let (mut chunked, mut content_length) = (false, None);
+        for (name, val) in lines.filter_map(|l| l.split_once(':')) {
+            if name.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            } else if name.eq_ignore_ascii_case("content-length") {
+                let trimmed = val.trim();
+                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(bad_http("bad Content-Length"));
+                }
+                content_length = Some(
+                    trimmed
+                        .parse::<usize>()
+                        .map_err(|_| bad_http("bad Content-Length"))?,
+                );
+            }
+        }
+
+        let rest = &raw[end + 4..];
+        // RFC 9110 §15.2: skip 1xx interim responses (except 101) and read the final response.
+        if matches!(status, 100 | 102..=199) {
+            interims += 1;
+            if interims > MAX_INTERIM_RESPONSES {
+                return Err(bad_http("too many 1xx interim responses"));
+            }
+            raw = rest;
+            continue;
+        }
+        break (status, chunked, content_length, rest);
+    };
+
+    if matches!(status, 101 | 204 | 304) {
+        return Ok((status, Vec::new()));
     }
 
-    let body = &raw[end + 4..];
     let decoded = if chunked {
         decode_chunked(body)?
     } else if let Some(len) = content_length {
@@ -284,6 +322,14 @@ mod tests {
             parse_http1_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap(),
             (200, b"hello world".to_vec())
         );
+        assert_eq!(
+            parse_http1_response(
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            )
+            .unwrap(),
+            (200, b"ok".to_vec())
+        );
+        assert!(parse_http1_response(b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nok").is_err());
     }
 
     #[tokio::test]

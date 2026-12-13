@@ -112,7 +112,7 @@ async fn cmd_run() -> Result<()> {
         if prefer_chacha {
             "ChaCha20-Poly1305"
         } else {
-            "AES-128-GCM"
+            "AES-256-GCM"
         },
         !prefer_chacha
     );
@@ -135,8 +135,12 @@ async fn cmd_run() -> Result<()> {
 /// returning `Ok` exits 0, so systemd (`Restart=on-failure`) leaves a deleted
 /// connector stopped. Any transport failure just backs off into that check.
 async fn reconnect_loop(config: &Config, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    let provider = Arc::new(x2rp_proto::tls::crypto_provider(
+        x2rp_proto::tls::prefers_chacha20(),
+    ));
     let tls_config = Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_platform_verifier()?
             .with_no_client_auth(),
     );

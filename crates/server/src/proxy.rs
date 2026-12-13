@@ -566,7 +566,7 @@ impl ProxyHttp for Gateway {
                     "Invalid relay target URL (must be http://): {}",
                     resource.target
                 );
-                return Err(Error::new(ErrorType::ConnectError));
+                return Err(Error::new_up(ErrorType::ConnectError));
             }
             // The path is never dialed (`custom_l4` connects); it only keys the pool.
             let path = format!("/x2rp-relay/{}", resource.subdomain);
@@ -581,7 +581,7 @@ impl ProxyHttp for Gateway {
 
         let Ok((host, port, tls)) = x2rp_proto::parse_http_origin(&resource.target) else {
             tracing::error!("Invalid target URL: {}", resource.target);
-            return Err(Error::new(ErrorType::ConnectError));
+            return Err(Error::new_up(ErrorType::ConnectError));
         };
 
         // No connector: a same-host origin, and never the local admin API (control plane).
@@ -592,7 +592,7 @@ impl ProxyHttp for Gateway {
                 ADMIN_API_PORT,
                 resource.subdomain
             );
-            return Err(Error::new(ErrorType::ConnectError));
+            return Err(Error::new_up(ErrorType::ConnectError));
         }
 
         // DNS-rebinding / SSRF guard: resolve and validate the target IP.
@@ -602,7 +602,7 @@ impl ProxyHttp for Gateway {
             .await
             .ok_or_else(|| {
                 tracing::warn!("Block DNS/SSRF: {host} resolves to no allowed IP");
-                Error::new(ErrorType::ConnectError)
+                Error::new_up(ErrorType::ConnectError)
             })?;
 
         tracing::debug!(
@@ -681,6 +681,12 @@ impl ProxyHttp for Gateway {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        // Do not attach final-response headers to interim 1xx responses (100/102/103).
+        if upstream_response.status.is_informational()
+            && upstream_response.status != StatusCode::SWITCHING_PROTOCOLS
+        {
+            return Ok(());
+        }
         append_standard_security_headers(upstream_response);
         upstream_response.insert_header("X-Request-Id", &ctx.request_id)?;
         Ok(())

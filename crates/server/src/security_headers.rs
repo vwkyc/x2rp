@@ -65,7 +65,7 @@ pub fn append_standard_security_headers(resp: &mut pingora_http::ResponseHeader)
         let force =
             name == header::STRICT_TRANSPORT_SECURITY || name == header::X_CONTENT_TYPE_OPTIONS;
         if force || !resp.headers.contains_key(&name) {
-            let _ = resp.insert_header(name, value);
+            let _ = resp.insert_header(name, HeaderValue::from_static(value));
         }
     }
 }

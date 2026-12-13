@@ -149,8 +149,10 @@ receive coalescing (GRO) and batched receives, decrypts in place, and uses
 ChaCha8, an 8-round stream cipher that is cheap to run per packet. Path MTU
 discovery is capped so a masked packet still fits a 1500-byte MTU. Both the
 server and connector detect CPU AES hardware extensions at startup: hosts with
-AES instructions prefer AES-128-GCM, while hosts without them prefer
+AES instructions prefer AES-256-GCM, while hosts without them prefer
 ChaCha20-Poly1305 (enforced by server order on the HTTPS and QUIC listeners).
+TLS 1.3 uses `aws-lc-rs` with `X25519MLKEM768` hybrid post-quantum key exchange
+preferred ahead of classical X25519.
 Where the kernel has BBR, the installers set it as the TCP congestion control
 and `fq` as the default queueing discipline; `fq` applies to network interfaces
 from the next boot.
@@ -212,7 +214,7 @@ on the private host. The token is shown once. The command installs the
 connector version matching the server:
 
 ```sh
-curl -fsSL https://github.com/vwkyc/x2rp/releases/download/v1.2.3/install-connector.sh | sudo bash -s -- --server https://x2rp.example.com --token '<token>'
+curl -fsSL https://github.com/vwkyc/x2rp/releases/download/v1.3.0/install-connector.sh | sudo bash -s -- --server https://x2rp.example.com --token '<token>'
 ```
 
 Keep connectors on the server's version. After upgrading the server, run the
@@ -273,7 +275,7 @@ edge, routing and connection pooling;
 [Quinn](https://github.com/quinn-rs/quinn) for the QUIC transport;
 [Tokio](https://tokio.rs/) and [Axum](https://github.com/tokio-rs/axum) for
 the async runtime and admin API; [Rustls](https://github.com/rustls/rustls)
-and [ring](https://github.com/briansmith/ring) for TLS and its cryptography;
+and [aws-lc-rs](https://github.com/aws/aws-lc-rs) for TLS and its cryptography;
 [instant-acme](https://github.com/djc/instant-acme) for ACME certificate
 issuance; and Microsoft's [mimalloc](https://github.com/microsoft/mimalloc) as
 the global allocator.

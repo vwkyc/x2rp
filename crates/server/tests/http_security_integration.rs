@@ -41,16 +41,33 @@ fn csrf_app(state: GlobalState, path: &str) -> Router {
 }
 
 #[tokio::test]
-async fn csrf_blocks_mutating_request_without_matching_token() {
-    let app = csrf_app(test_state(test_auth()), "/resource");
+async fn csrf_returns_401_without_valid_session_and_403_without_matching_token() {
+    let auth = test_auth();
+    let (session_id, _) = auth.create_admin_session();
+    let app = csrf_app(test_state(auth), "/resource");
 
-    let req = Request::builder()
+    let unauth = Request::builder()
         .method("POST")
         .uri("/resource")
         .body(Body::empty())
         .expect("request should build");
+    let resp = app
+        .clone()
+        .oneshot(unauth)
+        .await
+        .expect("middleware should respond");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    let resp = app.oneshot(req).await.expect("middleware should respond");
+    let missing_csrf = Request::builder()
+        .method("POST")
+        .uri("/resource")
+        .header(header::COOKIE, format!("__Host-x2rp_session={session_id}"))
+        .body(Body::empty())
+        .expect("request should build");
+    let resp = app
+        .oneshot(missing_csrf)
+        .await
+        .expect("middleware should respond");
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
 
@@ -87,7 +104,7 @@ async fn csrf_rejects_cookie_header_match_without_session_binding() {
         .expect("request should build");
 
     let resp = app.oneshot(req).await.expect("middleware should respond");
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 /// Header and cookie agree, and the session is real, but the token was minted for

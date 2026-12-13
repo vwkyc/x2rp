@@ -35,6 +35,10 @@ pub const STREAM_RECV_WINDOW: usize = 256 * 1024;
 /// Threshold to grant drained bytes back (half a window).
 pub const WINDOW_UPDATE_THRESHOLD: usize = STREAM_RECV_WINDOW / 2;
 
+/// Per-stream message cap: prevents tiny-chunk floods from accumulating unbounded
+/// queue nodes inside a single `STREAM_RECV_WINDOW`.
+pub const STREAM_QUEUE_CAPACITY: usize = 4096;
+
 /// Shared connector↔transport message channel depth.
 pub const CONNECTOR_CHANNEL_CAPACITY: usize = 64;
 

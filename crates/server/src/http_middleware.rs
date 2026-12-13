@@ -22,10 +22,13 @@ pub async fn enforce_api_csrf(
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe && !exempt {
         let headers = req.headers();
+        let Some(sid) = extract_cookie_header(headers, ADMIN_SESSION_COOKIE)
+            .filter(|sid| state.auth.check_admin_session(sid))
+        else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
         let token = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
-        let session = extract_cookie_header(headers, ADMIN_SESSION_COOKIE);
-        let ok = matches!((token, session), (Some(token), Some(sid)) if state.auth.validate_admin_csrf(sid, token));
-        if !ok {
+        if !token.is_some_and(|token| state.auth.validate_admin_csrf(sid, token)) {
             return StatusCode::FORBIDDEN.into_response();
         }
     }

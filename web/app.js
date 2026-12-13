@@ -286,9 +286,10 @@ async function setEnabled(id, enabled) {
   route.enabled = enabled;
   try {
     await request('PUT', '/resources/' + id, { enabled });
-  } catch {
+  } catch (error) {
     route.enabled = before;
     drawRoutes();
+    alert(error.message || 'Could not update the route');
   }
 }
 
@@ -300,10 +301,13 @@ function targetProblem(target, connectorId) {
   let url;
   try { url = new URL(target); } catch { return 'Enter a full URL, like http://127.0.0.1:8080'; }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'The target must use http:// or https://';
+  if (url.username || url.password) return 'Target must not include embedded credentials';
   if ((url.pathname && url.pathname !== '/') || url.search || url.hash)
     return 'The target is an origin only: no path or query';
   if (!connectorId && !isThisHost(url.hostname))
     return 'Without a connector the target must be on this server (127.0.0.1, ::1 or localhost).';
+  if (!connectorId && url.port === '8800')
+    return 'Port 8800 is reserved for the admin API.';
   // A connector reaches the origin over plain TCP.
   if (connectorId && url.protocol !== 'http:') return 'Targets behind a connector must use http://';
   return null;
@@ -452,5 +456,7 @@ pick('#remove-route').addEventListener('click', async event => {
 
 // ── Start ──
 
-refresh().then(ok => { if (!ok) window.location.href = '/login.html'; });
+refresh().then(ok => {
+  if (!ok) alert('Failed to load console data. Please reload.');
+});
 setInterval(() => refresh(true), 30000);
