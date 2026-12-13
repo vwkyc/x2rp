@@ -149,10 +149,11 @@ receive coalescing (GRO) and batched receives, decrypts in place, and uses
 ChaCha8, an 8-round stream cipher that is cheap to run per packet. Path MTU
 discovery is capped so a masked packet still fits a 1500-byte MTU. Both the
 server and connector detect CPU AES hardware extensions at startup: hosts with
-AES instructions prefer AES-256-GCM, while hosts without them prefer
-ChaCha20-Poly1305 (enforced by server order on the HTTPS and QUIC listeners).
-TLS 1.3 uses `aws-lc-rs` with `X25519MLKEM768` hybrid post-quantum key exchange
-preferred ahead of classical X25519.
+AES instructions list AES-256-GCM first (connectors negotiate AES-256-GCM, while
+the server honors client cipher order so browsers pick their preferred suite),
+and hosts without them enforce ChaCha20-Poly1305 by server order on the HTTPS
+and QUIC listeners. TLS 1.3 uses `aws-lc-rs` with `X25519MLKEM768` hybrid
+post-quantum key exchange preferred ahead of classical X25519.
 Where the kernel has BBR, the installers set it as the TCP congestion control
 and `fq` as the default queueing discipline; `fq` applies to network interfaces
 from the next boot.
