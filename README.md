@@ -29,17 +29,24 @@ the server binary, and loads no external resources.
 ### Edge proxy
 
 The edge is built on [Pingora](https://github.com/cloudflare/pingora). It
-terminates TLS 1.2 and 1.3 on TCP 443 with strict SNI matching `<domain>` and
-`*.<domain>` and routes each request by `Host` to a loopback origin or a
-connector; missing or malformed `Host` headers get `400` and unknown hosts get
-`404`. TCP 80 enforces bounded connection and header limits, redirects the
+terminates TLS 1.2 (requiring Extended Master Secret) and TLS 1.3 on TCP 443
+with strict SNI matching `<domain>` and `*.<domain>`, enforces `SNI == Host`
+(`421`), caps URI length (`414`) and request header sizes (`431`), bounds
+global and per-client connection concurrency, and routes each request by `Host`
+to a loopback origin or a connector; missing or malformed `Host` headers get
+`400` and unknown hosts get `404`. TCP 80 enforces bounded global and per-client
+connection limits, general rate limiting, and header limits, redirects the
 domain and its single-label subdomains to HTTPS with `Connection: close`, and
 answers anything else with `400`.
 
 Origins receive `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto`,
-`X-Forwarded-Port`, `X-Forwarded-Host` and `X-Request-Id` set by the proxy, and
-any client-supplied `Forwarded` or `X-Scheme` header is removed. Responses carry
-an `X-Request-Id`, always
+`X-Forwarded-Port`, `X-Forwarded-Host` and a server-minted `X-Request-Id` set
+by the proxy, while client-supplied proxy, rewrite, and client-IP override
+headers (`Forwarded`, `X-Scheme`, `X-Original-URL`, `X-Rewrite-URL`,
+`X-Original-Host`, `X-Host`, `X-Forwarded-Server`, `X-Forwarded-Prefix`,
+`X-Forwarded-Ssl`, `Front-End-Https`, `True-Client-IP`, `CF-Connecting-IP`,
+`X-Client-IP`, `X-Cluster-Client-IP`) are removed. Responses carry
+the `X-Request-Id`, always
 enforce HSTS and `X-Content-Type-Options`, and add `Referrer-Policy` and
 `X-Frame-Options` where the origin did not set them. The console itself is
 served through the same edge from the admin API on `127.0.0.1:8800`.
@@ -59,11 +66,14 @@ flow control; a slow client then pauses only its own stream, although TCP
 head-of-line blocking still applies. A connector therefore works on any
 network that allows direct outbound connections to TCP 443.
 
-QUIC datagrams are masked with ChaCha8 and a random per-packet IV so that the
-tunnel is not easily identified as QUIC by deep packet inspection. The key is
-server-wide and handed only to authenticated connectors. This layer is
-camouflage; security comes from QUIC's TLS 1.3, with the connector verifying
-the server's certificate against the system trust store.
+QUIC datagrams are masked with authenticated ChaCha20-Poly1305 and a random
+per-packet IV so that the tunnel is not easily identified as QUIC by deep
+packet inspection and forged or probed UDP packets are dropped before Quinn
+sees them. The server also requires QUIC Retry address validation and caps
+pre-auth handshakes globally and per client. The obfuscation key is server-wide
+and handed only to authenticated connectors; transport encryption comes from
+QUIC's TLS 1.3, with the connector verifying the server's certificate against
+the system trust store.
 
 The connector does not parse HTTP. It splices bytes between each stream and
 its backend, so streamed responses and WebSocket upgrades pass through
@@ -145,8 +155,9 @@ never hold stream slots. On the server, Pingora's end of each tunnel is an
 in-memory pipe rather than a socket, costing no file descriptor or system call.
 
 The QUIC masking layer keeps the kernel's UDP segmentation offload (GSO),
-receive coalescing (GRO) and batched receives, decrypts in place, and uses
-ChaCha8, an 8-round stream cipher that is cheap to run per packet. Path MTU
+receive coalescing (GRO) and batched receives, authenticates and decrypts in
+place, and uses ChaCha20-Poly1305 via `aws-lc-rs` (stitched AVX2/NEON assembly)
+so per-packet overhead stays low across both AES and non-AES CPUs. Path MTU
 discovery is capped so a masked packet still fits a 1500-byte MTU. Both the
 server and connector detect CPU AES hardware extensions at startup: hosts with
 AES instructions list AES-256-GCM first (connectors negotiate AES-256-GCM, while

@@ -358,7 +358,7 @@ pub async fn read_frame(recv: &mut quinn::RecvStream) -> io::Result<Message> {
 /// on the connector for tunnels).
 pub fn quic_transport_config(max_peer_bidi_streams: u32) -> quinn::TransportConfig {
     use quinn::VarInt;
-    // Leave room for the obfuscation IV after Quinn sizes each packet.
+    // Leave room for the obfuscation IV and Poly1305 tag after Quinn sizes each packet.
     let mut mtu = quinn::MtuDiscoveryConfig::default();
     mtu.upper_bound(obfs::MTU_DISCOVERY_UPPER_BOUND);
     let mut config = quinn::TransportConfig::default();

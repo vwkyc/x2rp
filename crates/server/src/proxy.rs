@@ -22,9 +22,29 @@ use pingora_proxy::{FailToProxy, ProxyHttp, Session};
 
 use crate::connector_manager::{ConnectorManager, ConnectorRegistry};
 use crate::rate_limit::{
-    ClientKey, RateLimiter, RouteRateLimit, client_key, is_auth_sensitive_path,
+    ActiveClientLimiter, ActiveClientPermit, ClientKey, RateLimiter, RouteRateLimit, client_key,
+    is_auth_sensitive_path,
 };
 use crate::security_headers::append_standard_security_headers;
+
+/// Negotiated TLS SNI captured during the rustls handshake (`TlsAccept`) and attached
+/// to Pingora's `SslDigestExtension` so HTTP requests can verify SNI == `Host`.
+pub struct TlsSni(pub String);
+
+/// Maximum request-target (`path[?query]`) length accepted at the HTTPS edge (414).
+const MAX_URI_BYTES: usize = 8 * 1024;
+/// Maximum single header value length accepted at the HTTPS edge (431).
+const MAX_HEADER_VALUE_BYTES: usize = 8 * 1024;
+/// Maximum total raw header bytes accepted at the HTTPS edge (431).
+const MAX_TOTAL_HEADER_BYTES: usize = 32 * 1024;
+/// Maximum concurrent active relay streams a single client (IPv4 `/32` or IPv6 `/64`)
+/// may hold out of `MAX_ACTIVE_STREAMS` (128), preventing single-IP connector starvation.
+const MAX_RELAY_STREAMS_PER_CLIENT: usize = 24;
+/// Downstream write timeout for stalled slow-read clients (only fires while a write blocks,
+/// so idle WebSocket/SSE connections are unaffected).
+const DOWNSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum time Pingora spends draining an unread request body before closing downstream.
+const DOWNSTREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Shared with the create/update SSRF gate: same deadline to admit a resource as to route it.
 pub const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -124,20 +144,21 @@ impl std::fmt::Display for RequestLine<'_> {
     }
 }
 
-/// The client's `X-Request-Id` if it is short and plain (`[A-Za-z0-9_-]`, at most
-/// 128 bytes), so a caller can trace its own request; otherwise a fresh one. The
-/// charset keeps a client-chosen value from forging log lines or response headers.
-fn request_id_from_headers(headers: &http::HeaderMap) -> String {
-    headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| {
-            (1..=128).contains(&v.len())
-                && v.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        })
-        .map_or_else(crate::api::random_hex::<8>, str::to_string)
+/// True when request headers exceed edge size limits (8 KiB per header value or
+/// 32 KiB total header block), bounding Pingora's default 1 MiB header parser limit.
+fn headers_exceed_limits(headers: &http::HeaderMap) -> bool {
+    let mut total_bytes: usize = 0;
+    for (name, value) in headers {
+        let vlen = value.len();
+        if vlen > MAX_HEADER_VALUE_BYTES {
+            return true;
+        }
+        total_bytes = total_bytes.saturating_add(name.as_str().len() + vlen + 4);
+        if total_bytes > MAX_TOTAL_HEADER_BYTES {
+            return true;
+        }
+    }
+    false
 }
 
 /// Edge-generated error: plain text naming the status, e.g. `403 Forbidden`.
@@ -308,7 +329,9 @@ pub struct ProxyContext {
     /// Keyed by resource origins only, so it stays as small as the route table.
     dns_cache: RwLock<HashMap<String, DnsCacheEntry>>,
     domain: String,
-    rate_limiter: RateLimiter,
+    rate_limiter: Arc<RateLimiter>,
+    /// Per-client active relay stream limiter so one slow client cannot pin all 128 slots.
+    relay_streams: ActiveClientLimiter,
     pub connectors: Arc<ConnectorRegistry>,
 }
 
@@ -318,9 +341,17 @@ impl ProxyContext {
             resources: RwLock::default(),
             dns_cache: RwLock::default(),
             domain: crate::api::normalize_domain(domain),
-            rate_limiter: RateLimiter::default(),
+            rate_limiter: Arc::default(),
+            relay_streams: ActiveClientLimiter::new(
+                x2rp_proto::MAX_CONNECTOR_SESSIONS * x2rp_proto::MAX_ACTIVE_STREAMS,
+                MAX_RELAY_STREAMS_PER_CLIENT,
+            ),
             connectors,
         }
+    }
+
+    pub fn rate_limiter(&self) -> Arc<RateLimiter> {
+        Arc::clone(&self.rate_limiter)
     }
 
     fn fqdn(&self, subdomain: &str) -> String {
@@ -418,6 +449,8 @@ pub struct RequestCtx {
     request_id: String,
     /// Relay resources only: the connector tunnel, resolved in `request_filter`.
     relay: Option<Arc<RelayConnect>>,
+    /// Held for the duration of a relay-backed request to bound per-client stream slots.
+    _relay_permit: Option<ActiveClientPermit>,
 }
 
 /// The HTTPS edge, registered with Pingora on :443.
@@ -440,8 +473,35 @@ impl ProxyHttp for Gateway {
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
-        ctx.request_id = request_id_from_headers(&session.req_header().headers);
+        // Always mint a fresh 128-bit ID at the edge so clients cannot spoof log or origin IDs.
+        ctx.request_id = crate::api::random_hex::<16>();
+        session.set_write_timeout(Some(DOWNSTREAM_WRITE_TIMEOUT));
+        session.set_total_drain_timeout(Some(DOWNSTREAM_DRAIN_TIMEOUT));
         ctx.client_ip = client_ip_from_peer(session.client_addr().and_then(|a| a.as_inet()));
+
+        let (uri_too_long, headers_too_large) = {
+            let req_header = session.req_header();
+            let uri_len = req_header.uri.authority().map_or(0, |a| a.as_str().len())
+                + req_header
+                    .uri
+                    .path_and_query()
+                    .map_or(req_header.uri.path().len(), |pq| pq.as_str().len());
+            (
+                uri_len > MAX_URI_BYTES,
+                headers_exceed_limits(&req_header.headers),
+            )
+        };
+        if uri_too_long {
+            return send_error_response(session, &ctx.request_id, StatusCode::URI_TOO_LONG).await;
+        }
+        if headers_too_large {
+            return send_error_response(
+                session,
+                &ctx.request_id,
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            )
+            .await;
+        }
 
         let req_header = session.req_header();
         let parsed_host = req_header
@@ -451,6 +511,20 @@ impl ProxyHttp for Gateway {
             .or_else(|| req_header.uri.authority().map(http::uri::Authority::as_str))
             .and_then(parse_host_header)
             .map(str::to_ascii_lowercase);
+
+        // Enforce SNI == Host on TLS connections so a wildcard cert cannot front
+        // the admin console (`x2rp.<domain>`) or another vhost behind a different SNI.
+        if let Some(host) = parsed_host.as_deref()
+            && let Some(sni) = session
+                .digest()
+                .and_then(|d| d.ssl_digest.as_deref())
+                .and_then(|s| s.extension.get::<TlsSni>())
+            && !sni.0.eq_ignore_ascii_case(host)
+        {
+            return send_error_response(session, &ctx.request_id, StatusCode::MISDIRECTED_REQUEST)
+                .await;
+        }
+
         // Only x2rp.<domain> is the admin console; the apex is not.
         let is_admin_host = parsed_host
             .as_deref()
@@ -536,6 +610,20 @@ impl ProxyHttp for Gateway {
                 )
                 .await;
             };
+            let Some(permit) = self.ctx.relay_streams.try_acquire(limit_key) else {
+                tracing::warn!(
+                    "Relay stream concurrency cap reached for {host}: {} [req:{}]",
+                    RequestLine(session, ctx.client_ip),
+                    ctx.request_id
+                );
+                return send_error_response(
+                    session,
+                    &ctx.request_id,
+                    StatusCode::TOO_MANY_REQUESTS,
+                )
+                .await;
+            };
+            ctx._relay_permit = Some(permit);
             ctx.relay = Some(Arc::new(RelayConnect {
                 manager,
                 target: resource.target.clone(),
@@ -633,12 +721,28 @@ impl ProxyHttp for Gateway {
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        // Replace whatever the client sent: origins trust these to name the real peer.
+        // Strip/replace forwarded & URL/host-override headers: origins trust these for peer metadata.
         let client_ip = ctx
             .client_ip
             .map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
-        upstream_request.remove_header("Forwarded");
-        upstream_request.remove_header("X-Scheme");
+        for untrusted in [
+            "Forwarded",
+            "X-Scheme",
+            "X-Original-URL",
+            "X-Rewrite-URL",
+            "X-Original-Host",
+            "X-Host",
+            "X-Forwarded-Server",
+            "X-Forwarded-Prefix",
+            "X-Forwarded-Ssl",
+            "Front-End-Https",
+            "True-Client-IP",
+            "CF-Connecting-IP",
+            "X-Client-IP",
+            "X-Cluster-Client-IP",
+        ] {
+            upstream_request.remove_header(untrusted);
+        }
         upstream_request.insert_header("X-Forwarded-For", &client_ip)?;
         upstream_request.insert_header("X-Real-IP", &client_ip)?;
         // Always "https" / 443: Gateway is only registered on the TLS listener ([::]:443).
@@ -785,25 +889,27 @@ mod tests {
         }
     }
 
-    /// A client-supplied ID is echoed into logs and a response header, so only a
-    /// short, plain one is honoured; anything else gets a fresh ID.
     #[test]
-    fn request_id_honours_only_plain_client_ids() {
-        let with = |value: &str| {
-            let mut headers = http::HeaderMap::new();
-            headers.insert("x-request-id", value.parse().expect("header value"));
-            request_id_from_headers(&headers)
-        };
-        assert_eq!(with("trace_42-ab"), "trace_42-ab");
-        for hostile in ["a b", "x\"y", "id]z", &"a".repeat(129), ""] {
-            let id = with(hostile);
-            assert_ne!(id, hostile);
-            assert!(!id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
-        }
-        assert_ne!(
-            request_id_from_headers(&http::HeaderMap::new()),
-            request_id_from_headers(&http::HeaderMap::new())
+    fn headers_exceed_limits_enforces_single_and_total_caps() {
+        let mut normal = http::HeaderMap::new();
+        normal.insert(header::HOST, "app.example.com".parse().unwrap());
+        assert!(!headers_exceed_limits(&normal));
+
+        let mut oversized_value = http::HeaderMap::new();
+        oversized_value.insert(
+            header::REFERER,
+            "a".repeat(MAX_HEADER_VALUE_BYTES + 1).parse().unwrap(),
         );
+        assert!(headers_exceed_limits(&oversized_value));
+
+        let mut oversized_total = http::HeaderMap::new();
+        for i in 0..10 {
+            oversized_total.insert(
+                http::HeaderName::from_bytes(format!("x-h-{i}").as_bytes()).unwrap(),
+                "a".repeat(4096).parse().unwrap(),
+            );
+        }
+        assert!(headers_exceed_limits(&oversized_total));
     }
 
     /// Parsed once at publish time; an entry that no longer parses must deny

@@ -35,6 +35,11 @@ export PATH="$TOOLS/bin:$PATH"
 TRIPLE="${TARGET//-/_}"
 export "CARGO_TARGET_${TRIPLE^^}_LINKER=$ARCH-linux-musl-gcc"
 export "CC_$TRIPLE=$ARCH-linux-musl-gcc" "CXX_$TRIPLE=$ARCH-linux-musl-g++"
+# Harden C/C++ dependencies (aws-lc-sys, mimalloc-sys) with stack canaries, clash protection,
+# and AArch64 PAC/BTI (degrades cleanly to NOPs on older ARMv8.0 CPUs).
+HARDENED_CFLAGS="-fstack-protector-strong -fstack-clash-protection"
+[ "$ARCH" = aarch64 ] && HARDENED_CFLAGS+=" -mbranch-protection=standard"
+export "CFLAGS_$TRIPLE=$HARDENED_CFLAGS" "CXXFLAGS_$TRIPLE=$HARDENED_CFLAGS"
 rustup target add "$TARGET" >/dev/null 2>&1 || true
 
 case "$WHAT" in

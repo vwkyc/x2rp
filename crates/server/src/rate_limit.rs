@@ -1,12 +1,12 @@
 //! Per-client sharded GCRA rate limits for the HTTPS edge.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 /// Default sustained per-client limit for routes and non-auth edge traffic.
 pub const DEFAULT_GENERAL_RPM: u32 = 500;
@@ -17,14 +17,14 @@ pub const MAX_ROUTE_RPM: u32 = 1_000_000;
 /// Upper bound on custom per-route burst size.
 pub const MAX_ROUTE_BURST: u32 = 100_000;
 
-// Cap map size so unbounded client IPs cannot grow RAM forever. Many source IPs can churn entries and obtain a fresh burst (classic in-memory limiter tradeoff).
-const SHARDS: usize = 16;
-const SHARD_MAX_ENTRIES: usize = 125; // 16 * 125 = 2_000 total cap
+// Cap map size so unbounded client IPs cannot grow RAM forever.
+const SHARDS: usize = 64;
+const SHARD_MAX_ENTRIES: usize = 1_024; // 64 * 1_024 = 65_536 total cap
 const MAX_LIMITER_IDLE_SECS: u64 = 900;
 /// Minimum interval between capacity-triggered expiry sweeps per shard.
 const CLEANUP_COOLDOWN_SECS: u64 = 30;
 /// Batch eviction size per shard so floods amortize O(N) scans across inserts.
-const EVICT_BATCH_SIZE: usize = 8;
+const EVICT_BATCH_SIZE: usize = 32;
 const NANOS_PER_MINUTE: u64 = 60_000_000_000;
 
 /// Process-local monotonic origin for GCRA nanosecond timestamps (~584 years in `u64`).
@@ -53,17 +53,24 @@ pub enum ClientKey {
 impl ClientKey {
     fn shard_index(self) -> usize {
         let seed = *SHARD_SEED;
-        let mix = match self {
-            Self::V4(v4) => {
-                ((u64::from(u32::from(v4)) ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60)
-                    as usize
-            }
-            Self::V6Prefix(prefix) => {
-                ((prefix ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize
-            }
-            Self::Unknown => (seed >> 60) as usize,
+        let key = match self {
+            Self::V4(v4) => u64::from(u32::from(v4)),
+            Self::V6Prefix(prefix) => prefix,
+            Self::Unknown => 0,
         };
-        mix & (SHARDS - 1)
+        (((key ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SHARDS.trailing_zeros()))
+            as usize)
+            & (SHARDS - 1)
+    }
+}
+
+impl std::fmt::Display for ClientKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::V4(v4) => write!(f, "{v4}"),
+            Self::V6Prefix(prefix) => write!(f, "{}/64", Ipv6Addr::from(u128::from(prefix) << 64)),
+            Self::Unknown => f.write_str("unknown"),
+        }
     }
 }
 
@@ -126,7 +133,7 @@ impl RateTier {
             entry.last_seen_secs.store(now_secs, Ordering::Relaxed);
             return self.try_consume(entry, now_ns);
         }
-        Self::make_room_locked(&mut clients, &shard.last_cleanup_secs, now_secs);
+        self.make_room_locked(&mut clients, &shard.last_cleanup_secs, now_secs, now_ns);
         let entry = clients.entry(key).or_insert_with(|| Entry {
             tat_ns: AtomicU64::new(0),
             last_seen_secs: AtomicU64::new(now_secs),
@@ -146,9 +153,11 @@ impl RateTier {
     }
 
     fn make_room_locked(
+        &self,
         clients: &mut HashMap<ClientKey, Entry>,
         last_cleanup_secs: &AtomicU64,
         now: u64,
+        now_ns: u64,
     ) {
         if clients.len() < SHARD_MAX_ENTRIES {
             return;
@@ -164,16 +173,22 @@ impl RateTier {
                 return;
             }
         }
-        let mut entries: Vec<(u64, ClientKey)> = clients
+        // Evict idle and single-request entries (`tat_ns <= now_ns + interval_ns`) first
+        // so unseen-IP floods cannot evict actively rate-limited clients for fresh bursts.
+        let single_req_horizon = now_ns.saturating_add(self.interval_ns);
+        let mut entries: Vec<((bool, u64), ClientKey)> = clients
             .iter()
-            .map(|(&k, entry)| (entry.last_seen_secs.load(Ordering::Relaxed), k))
+            .map(|(&k, entry)| {
+                let throttled = entry.tat_ns.load(Ordering::Relaxed) > single_req_horizon;
+                ((throttled, entry.last_seen_secs.load(Ordering::Relaxed)), k)
+            })
             .collect();
         let excess = entries
             .len()
             .saturating_sub(SHARD_MAX_ENTRIES.saturating_sub(EVICT_BATCH_SIZE));
         let remove_count = excess.max(1).min(entries.len());
         if remove_count < entries.len() {
-            entries.select_nth_unstable_by_key(remove_count - 1, |(ts, _)| *ts);
+            entries.select_nth_unstable_by_key(remove_count - 1, |(sort_key, _)| *sort_key);
         }
         for (_, key) in entries.into_iter().take(remove_count) {
             clients.remove(&key);
@@ -281,6 +296,59 @@ impl RateLimiter {
     pub fn cleanup_stale(&self) {
         self.general.cleanup_stale();
         self.auth.cleanup_stale();
+    }
+}
+
+/// Bounded per-client concurrency guard (IPv4 `/32` or IPv6 `/64`) backed by a
+/// global semaphore so a single client cannot exhaust shared connection/stream slots.
+pub struct ActiveClientLimiter {
+    max_per_client: usize,
+    global: Arc<tokio::sync::Semaphore>,
+    counts: Arc<Mutex<HashMap<ClientKey, usize>>>,
+}
+
+/// RAII permit acquired from [`ActiveClientLimiter::try_acquire`].
+pub struct ActiveClientPermit {
+    key: ClientKey,
+    counts: Arc<Mutex<HashMap<ClientKey, usize>>>,
+    _global: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for ActiveClientPermit {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock();
+        if let Some(n) = counts.get_mut(&self.key) {
+            if *n <= 1 {
+                counts.remove(&self.key);
+            } else {
+                *n -= 1;
+            }
+        }
+    }
+}
+
+impl ActiveClientLimiter {
+    pub fn new(max_global: usize, max_per_client: usize) -> Self {
+        Self {
+            max_per_client,
+            global: Arc::new(tokio::sync::Semaphore::new(max_global)),
+            counts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn try_acquire(&self, key: ClientKey) -> Option<ActiveClientPermit> {
+        let global = self.global.clone().try_acquire_owned().ok()?;
+        let mut counts = self.counts.lock();
+        if counts.get(&key).copied().unwrap_or(0) >= self.max_per_client {
+            return None;
+        }
+        *counts.entry(key).or_insert(0) += 1;
+        drop(counts);
+        Some(ActiveClientPermit {
+            key,
+            counts: Arc::clone(&self.counts),
+            _global: global,
+        })
     }
 }
 
@@ -410,5 +478,69 @@ mod tests {
             !tier.check(ip),
             "custom burst of 3 must cap the 4th request"
         );
+    }
+
+    #[test]
+    fn eviction_prefers_unthrottled_entries_over_actively_throttled_ones() {
+        let tier = RateTier::new(40, 15);
+        let keys: Vec<ClientKey> = (0u32..)
+            .map(|n| ClientKey::V4(Ipv4Addr::from(0xc633_6400 + n)))
+            .filter(|k| k.shard_index() == 0)
+            .take(SHARD_MAX_ENTRIES + 1)
+            .collect();
+        let (throttled, flood_keys, incoming) = (
+            keys[0],
+            &keys[1..SHARD_MAX_ENTRIES],
+            keys[SHARD_MAX_ENTRIES],
+        );
+        // Exhaust burst on `throttled`, then fill the rest of the shard with fresh
+        // 1-request flood IPs (whose real `tat_ns` is `now_ns + interval_ns`).
+        for _ in 0..15 {
+            assert!(tier.check(throttled));
+        }
+        assert!(!tier.check(throttled));
+        for &k in flood_keys {
+            assert!(tier.check(k));
+        }
+        // Age `throttled` so only the throttled classification protects it over newer flood IPs.
+        let now_secs = now_monotonic_secs();
+        {
+            let clients = tier.shards[0].clients.read();
+            clients[&throttled]
+                .last_seen_secs
+                .store(now_secs.saturating_sub(10), Ordering::Relaxed);
+            for &k in flood_keys {
+                clients[&k]
+                    .last_seen_secs
+                    .store(now_secs + 10, Ordering::Relaxed);
+            }
+        }
+        tier.check(incoming);
+        let clients = tier.shards[0].clients.read();
+        assert_eq!(
+            flood_keys
+                .iter()
+                .filter(|k| !clients.contains_key(k))
+                .count(),
+            EVICT_BATCH_SIZE
+        );
+        assert!(clients.contains_key(&throttled));
+    }
+
+    #[test]
+    fn active_client_limiter_enforces_per_client_and_global_caps() {
+        let limiter = ActiveClientLimiter::new(3, 2);
+        let a = client_key("203.0.113.1".parse().unwrap());
+        let b = client_key("203.0.113.2".parse().unwrap());
+        let p1 = limiter.try_acquire(a).expect("slot 1 for a");
+        let p2 = limiter.try_acquire(a).expect("slot 2 for a");
+        assert!(limiter.try_acquire(a).is_none(), "per-client cap reached");
+        let p3 = limiter
+            .try_acquire(b)
+            .expect("b can still take global slot 3");
+        assert!(limiter.try_acquire(b).is_none(), "global cap reached");
+        drop(p1);
+        let _p4 = limiter.try_acquire(a).expect("released slot reused");
+        drop((p2, p3));
     }
 }

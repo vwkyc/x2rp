@@ -134,7 +134,8 @@ main() {
         done
     fi
 
-    # Larger socket buffers keep QUIC from dropping under load; BBR where the kernel has it.
+    # Larger socket buffers keep QUIC from dropping under load; BBR where the kernel has it;
+    # standard Linux network hardening (loose rp_filter=2 preserves asymmetric/VPN routing).
     mkdir -p "${SYSCTL%/*}"
     {
         echo "net.core.rmem_max = 4194304"
@@ -143,8 +144,27 @@ main() {
             echo "net.core.default_qdisc = fq"
             echo "net.ipv4.tcp_congestion_control = bbr"
         fi
+        echo "net.ipv4.tcp_syncookies = 1"
+        echo "net.ipv4.tcp_max_syn_backlog = 8192"
+        echo "net.ipv4.tcp_rfc1337 = 1"
+        echo "net.ipv4.conf.all.rp_filter = 2"
+        echo "net.ipv4.conf.default.rp_filter = 2"
+        echo "net.ipv4.conf.all.accept_redirects = 0"
+        echo "net.ipv4.conf.default.accept_redirects = 0"
+        echo "net.ipv4.conf.all.secure_redirects = 0"
+        echo "net.ipv4.conf.default.secure_redirects = 0"
+        echo "net.ipv4.conf.all.send_redirects = 0"
+        echo "net.ipv4.conf.default.send_redirects = 0"
+        echo "net.ipv6.conf.all.accept_redirects = 0"
+        echo "net.ipv6.conf.default.accept_redirects = 0"
+        echo "net.ipv4.conf.all.accept_source_route = 0"
+        echo "net.ipv4.conf.default.accept_source_route = 0"
+        echo "net.ipv6.conf.all.accept_source_route = 0"
+        echo "net.ipv6.conf.default.accept_source_route = 0"
+        echo "net.ipv4.icmp_echo_ignore_broadcasts = 1"
+        echo "net.ipv4.icmp_ignore_bogus_error_responses = 1"
     } > "$SYSCTL"
-    sysctl -p "$SYSCTL" >/dev/null || true
+    sysctl -p "$SYSCTL" >/dev/null 2>&1 || true
 
     install -m 0755 "$SRC" "$BIN"
     id -u "$SERVICE" >/dev/null 2>&1 ||
@@ -179,14 +199,23 @@ ProtectHome=true
 ProtectSystem=strict
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
 ReadWritePaths=$DATA
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
+RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
+KeyringMode=private
 SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
 
 [Install]
 WantedBy=multi-user.target

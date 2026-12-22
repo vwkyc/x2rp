@@ -131,8 +131,10 @@ main() {
         install -d -m 0750 -o root -g "$NAME" "$CONF_DIR"
         ( umask 077; jq -n --arg server "$SERVER" --arg token "$TOKEN" '{$server, $token}' > "$CONF" )
         chown "$NAME:$NAME" "$CONF"
-        chmod 0640 "$CONF"
+        chmod 0600 "$CONF"
         unset TOKEN
+    elif [[ -f $CONF && ! -L $CONF ]]; then
+        chmod 0600 "$CONF"
     fi
 
     cat > "$UNIT" <<UNIT
@@ -157,13 +159,22 @@ ProtectHome=true
 ProtectSystem=strict
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
+RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
+KeyringMode=private
 SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
 UMask=0077
 
 [Install]

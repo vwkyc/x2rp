@@ -52,7 +52,15 @@ jobs:
         # X2RP_REPO makes the admin console hand out a connector install command
         # for this release.
         run: |
-          docker run --rm -v "$PWD":/src -w /src -e X2RP_REPO="$GITHUB_REPOSITORY" \
+          CFLAGS="-fstack-protector-strong -fstack-clash-protection"
+          if [ "${{ matrix.arch }}" = "aarch64" ]; then
+            CFLAGS="$CFLAGS -mbranch-protection=standard"
+          fi
+          TRIPLE="${{ matrix.arch }}_unknown_linux_musl"
+          docker run --rm -v "$PWD":/src -w /src \
+            -e X2RP_REPO="$GITHUB_REPOSITORY" \
+            -e "CFLAGS_${TRIPLE}=$CFLAGS" \
+            -e "CXXFLAGS_${TRIPLE}=$CFLAGS" \
             ${{ matrix.image }} cargo build --release --locked -p x2rp -p x2rp-connector
           mkdir dist
           for bin in x2rp x2rp-connector; do

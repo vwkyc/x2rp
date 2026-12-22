@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quinn::{Endpoint, ServerConfig, VarInt};
-use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 use x2rp_proto::obfs::ObfuscatedSocket;
 use x2rp_proto::{ALPN, MAX_CONNECTOR_SESSIONS, Message, read_frame};
 
 use crate::api::GlobalState;
 use crate::connector_manager::Link;
+use crate::rate_limit::{ActiveClientLimiter, ActiveClientPermit, client_key};
 use crate::transport::{RegisterRelayError, register_relay_session, set_last_seen};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -71,11 +71,19 @@ pub fn create_quic_endpoint(
 }
 
 pub async fn quic_accept_loop(endpoint: Endpoint, state: GlobalState) {
-    // Cap in-flight unauthenticated handshakes so UDP floods cannot spawn unbounded tasks.
-    let handshakes = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    // Pre-auth global + per-client handshake cap so one IP or leaked obfuscation
+    // secret cannot starve authenticated connectors. Require QUIC Retry address
+    // validation so spoofed UDP Initials cannot burn TLS/MLKEM CPU or amplify 3x.
+    const MAX_HANDSHAKES_PER_CLIENT: usize = 4;
+    let handshakes = ActiveClientLimiter::new(MAX_CONCURRENT_HANDSHAKES, MAX_HANDSHAKES_PER_CLIENT);
     while let Some(incoming) = endpoint.accept().await {
         let remote = incoming.remote_address();
-        let Ok(handshake_permit) = handshakes.clone().try_acquire_owned() else {
+        if !incoming.remote_address_validated() && incoming.may_retry() {
+            let _ = incoming.retry();
+            continue;
+        }
+        let key = client_key(remote.ip().to_canonical());
+        let Some(handshake_permit) = handshakes.try_acquire(key) else {
             debug!("QUIC handshake cap reached; ignoring incoming from {remote}");
             incoming.ignore();
             continue;
@@ -104,7 +112,7 @@ pub async fn quic_accept_loop(endpoint: Endpoint, state: GlobalState) {
 async fn run_session(
     connection: quinn::Connection,
     state: GlobalState,
-    handshake_permit: tokio::sync::OwnedSemaphorePermit,
+    handshake_permit: ActiveClientPermit,
     auth_deadline: tokio::time::Instant,
 ) -> Result<(), BoxError> {
     let auth = async {

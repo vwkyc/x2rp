@@ -1,5 +1,7 @@
-//! ChaCha8 UDP obfuscation for QUIC (random per-packet IV).
-//! Masks QUIC headers from DPI only; primary crypto is QUIC/TLS.
+//! Authenticated ChaCha20-Poly1305 UDP obfuscation for QUIC (random per-packet IV).
+//! Masks QUIC headers from DPI and rejects unauthenticated/probed datagrams before
+//! Quinn sees them (preventing Stateless Reset / Version Negotiation fingerprinting).
+//! Uses `aws-lc-rs` stitched AVX2/NEON assembly; QUIC/TLS remains the transport crypto.
 
 use std::io;
 use std::net::SocketAddr;
@@ -7,16 +9,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use chacha20::{
-    ChaCha8,
-    cipher::{KeyIvInit, StreamCipher},
-};
+use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller};
 use rand::Rng;
 use socket2::{Domain, Protocol, Socket, Type};
 
 const IV_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+const OVERHEAD_LEN: usize = IV_LEN + TAG_LEN;
 
 /// Decode a 64-char hex string into a 32-byte QUIC obfuscation secret.
 pub fn decode_secret_hex(s: &str) -> Option<[u8; 32]> {
@@ -38,12 +39,20 @@ pub fn decode_secret_hex(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Quinn MTU discovery upper bound reduced by [`IV_LEN`] so QUIC + IV fits Ethernet (1452B).
-pub(crate) const MTU_DISCOVERY_UPPER_BOUND: u16 = 1452 - IV_LEN as u16;
+/// Quinn MTU discovery upper bound reduced by [`OVERHEAD_LEN`] so QUIC + IV +
+/// Poly1305 tag fits within a typical Ethernet path (IPv6: 1500 - 40 - 8 = 1452).
+pub(crate) const MTU_DISCOVERY_UPPER_BOUND: u16 = 1452 - OVERHEAD_LEN as u16;
+
+fn aead_key(secret: &[u8; 32]) -> LessSafeKey {
+    LessSafeKey::new(
+        UnboundKey::new(&aead::CHACHA20_POLY1305, secret)
+            .expect("32-byte key is valid for CHACHA20_POLY1305"),
+    )
+}
 
 pub struct ObfuscatedSocket {
     inner: Arc<dyn AsyncUdpSocket>,
-    secret: [u8; 32],
+    key: LessSafeKey,
 }
 
 thread_local! {
@@ -66,7 +75,7 @@ impl ObfuscatedSocket {
         socket.bind(&addr.into())?;
         Ok(Self {
             inner: TokioRuntime.wrap_udp_socket(std::net::UdpSocket::from(socket))?,
-            secret,
+            key: aead_key(&secret),
         })
     }
 }
@@ -80,13 +89,13 @@ fn effective_segment_size(transmit: &Transmit<'_>) -> usize {
 
 fn encode_transmit<'a>(
     transmit: &Transmit<'a>,
-    secret: &[u8; 32],
+    key: &LessSafeKey,
     out: &'a mut Vec<u8>,
 ) -> Transmit<'a> {
     out.clear();
     let segment_size = effective_segment_size(transmit);
     let segment_count = transmit.contents.len().div_ceil(segment_size);
-    out.reserve(transmit.contents.len() + IV_LEN * segment_count);
+    out.reserve(transmit.contents.len() + OVERHEAD_LEN * segment_count);
 
     let mut rng = rand::rng();
     for chunk in transmit.contents.chunks(segment_size) {
@@ -96,20 +105,27 @@ fn encode_transmit<'a>(
 
         let start = out.len();
         out.extend_from_slice(chunk);
-        ChaCha8::new(&(*secret).into(), &iv.into()).apply_keystream(&mut out[start..]);
+        let tag = key
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(iv),
+                Aad::empty(),
+                &mut out[start..],
+            )
+            .expect("ChaCha20-Poly1305 seal cannot fail for UDP datagram sizes");
+        out.extend_from_slice(tag.as_ref());
     }
 
     Transmit {
         destination: transmit.destination,
         ecn: transmit.ecn,
         contents: out.as_slice(),
-        segment_size: (segment_count > 1).then_some(segment_size + IV_LEN),
+        segment_size: (segment_count > 1).then_some(segment_size + OVERHEAD_LEN),
         src_ip: transmit.src_ip,
     }
 }
 
-fn decrypt_meta_payload(buf: &mut [u8], meta: &mut RecvMeta, secret: &[u8; 32]) -> io::Result<()> {
-    if meta.len == 0 || meta.len > buf.len() || meta.stride <= IV_LEN {
+fn decrypt_meta_payload(buf: &mut [u8], meta: &mut RecvMeta, key: &LessSafeKey) -> io::Result<()> {
+    if meta.len == 0 || meta.len > buf.len() || meta.stride <= OVERHEAD_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "obfuscated datagram is too small",
@@ -124,7 +140,7 @@ fn decrypt_meta_payload(buf: &mut [u8], meta: &mut RecvMeta, secret: &[u8; 32]) 
     while segment_start < encrypted_len {
         let segment_end = (segment_start + encrypted_stride).min(encrypted_len);
         let segment_len = segment_end - segment_start;
-        if segment_len <= IV_LEN {
+        if segment_len <= OVERHEAD_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "obfuscated datagram segment is too small",
@@ -133,18 +149,30 @@ fn decrypt_meta_payload(buf: &mut [u8], meta: &mut RecvMeta, secret: &[u8; 32]) 
 
         let mut iv = [0u8; IV_LEN];
         iv.copy_from_slice(&buf[segment_start..segment_start + IV_LEN]);
+        let ct_start = segment_start + IV_LEN;
+        let payload_len = segment_len - OVERHEAD_LEN;
 
-        let payload_len = segment_len - IV_LEN;
-        buf.copy_within(segment_start + IV_LEN..segment_end, write_offset);
-        ChaCha8::new(&(*secret).into(), &iv.into())
-            .apply_keystream(&mut buf[write_offset..write_offset + payload_len]);
+        let plaintext = key
+            .open_in_place(
+                Nonce::assume_unique_for_key(iv),
+                Aad::empty(),
+                &mut buf[ct_start..segment_end],
+            )
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "obfuscated datagram authentication failed",
+                )
+            })?;
+        debug_assert_eq!(plaintext.len(), payload_len);
+        buf.copy_within(ct_start..ct_start + payload_len, write_offset);
 
         write_offset += payload_len;
         segment_start += encrypted_stride;
     }
 
     meta.len = write_offset;
-    meta.stride = encrypted_stride - IV_LEN;
+    meta.stride = encrypted_stride - OVERHEAD_LEN;
     Ok(())
 }
 
@@ -164,7 +192,7 @@ impl AsyncUdpSocket for ObfuscatedSocket {
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         SEND_BUFFER.with(|cell| {
             let mut buf = cell.borrow_mut();
-            let encoded = encode_transmit(transmit, &self.secret, &mut buf);
+            let encoded = encode_transmit(transmit, &self.key, &mut buf);
             self.inner.try_send(&encoded)
         })
     }
@@ -189,7 +217,7 @@ impl AsyncUdpSocket for ObfuscatedSocket {
         }
         let mut valid_count = 0usize;
         for index in 0..packet_count {
-            if decrypt_meta_payload(&mut bufs[index], &mut meta[index], &self.secret).is_ok() {
+            if decrypt_meta_payload(&mut bufs[index], &mut meta[index], &self.key).is_ok() {
                 bufs.swap(valid_count, index);
                 meta.swap(valid_count, index);
                 valid_count += 1;
@@ -228,6 +256,7 @@ mod tests {
 
     #[test]
     fn encode_and_decrypt_single_segment_roundtrip() {
+        let key = aead_key(&TEST_SECRET);
         let payload = b"hello over quic";
         let transmit = Transmit {
             destination: "127.0.0.1:443".parse().expect("socket addr should parse"),
@@ -238,7 +267,7 @@ mod tests {
         };
 
         let mut encoded = Vec::new();
-        let encoded_transmit = encode_transmit(&transmit, &TEST_SECRET, &mut encoded);
+        let encoded_transmit = encode_transmit(&transmit, &key, &mut encoded);
         let mut recv_buf = encoded_transmit.contents.to_vec();
         let mut meta = RecvMeta {
             addr: transmit.destination,
@@ -247,7 +276,7 @@ mod tests {
             ..RecvMeta::default()
         };
 
-        decrypt_meta_payload(&mut recv_buf, &mut meta, &TEST_SECRET)
+        decrypt_meta_payload(&mut recv_buf, &mut meta, &key)
             .expect("single segment should decrypt");
 
         assert_eq!(&recv_buf[..meta.len], payload);
@@ -257,6 +286,7 @@ mod tests {
 
     #[test]
     fn encode_and_decrypt_multi_segment_roundtrip() {
+        let key = aead_key(&TEST_SECRET);
         let payload = b"abcdefghijklmnopqrstuvwxyz0123456789";
         let transmit = Transmit {
             destination: "127.0.0.1:443".parse().expect("socket addr should parse"),
@@ -267,7 +297,7 @@ mod tests {
         };
 
         let mut encoded = Vec::new();
-        let encoded_transmit = encode_transmit(&transmit, &TEST_SECRET, &mut encoded);
+        let encoded_transmit = encode_transmit(&transmit, &key, &mut encoded);
         let mut recv_buf = encoded_transmit.contents.to_vec();
         let mut meta = RecvMeta {
             addr: transmit.destination,
@@ -278,7 +308,7 @@ mod tests {
             ..RecvMeta::default()
         };
 
-        decrypt_meta_payload(&mut recv_buf, &mut meta, &TEST_SECRET)
+        decrypt_meta_payload(&mut recv_buf, &mut meta, &key)
             .expect("multi-segment payload should decrypt");
 
         assert_eq!(&recv_buf[..meta.len], payload);
@@ -287,20 +317,56 @@ mod tests {
     }
 
     #[test]
-    fn decrypt_rejects_too_small_segments() {
-        let mut recv_buf = vec![0u8; IV_LEN];
+    fn decrypt_rejects_too_small_and_tampered_segments() {
+        let key = aead_key(&TEST_SECRET);
+        let wrong_aead = aead_key(&[0xAA; 32]);
+        let mut recv_buf = vec![0u8; OVERHEAD_LEN];
         let mut meta = RecvMeta {
             addr: "127.0.0.1:443".parse().expect("socket addr should parse"),
-            len: IV_LEN,
-            stride: IV_LEN,
+            len: OVERHEAD_LEN,
+            stride: OVERHEAD_LEN,
             ..RecvMeta::default()
         };
 
-        assert!(decrypt_meta_payload(&mut recv_buf, &mut meta, &TEST_SECRET).is_err());
+        assert!(decrypt_meta_payload(&mut recv_buf, &mut meta, &key).is_err());
+
+        // Random / tampered ciphertext or tag must fail MAC verification before Quinn sees it.
+        let payload = b"hello over quic";
+        let transmit = Transmit {
+            destination: meta.addr,
+            ecn: None,
+            contents: payload,
+            segment_size: None,
+            src_ip: None,
+        };
+        let mut encoded = Vec::new();
+        let encoded_transmit = encode_transmit(&transmit, &key, &mut encoded);
+        for flip_idx in [IV_LEN, encoded_transmit.contents.len() - 1] {
+            let mut tampered = encoded_transmit.contents.to_vec();
+            tampered[flip_idx] ^= 0x01;
+            let mut tmeta = RecvMeta {
+                addr: meta.addr,
+                len: tampered.len(),
+                stride: tampered.len(),
+                ..RecvMeta::default()
+            };
+            assert!(decrypt_meta_payload(&mut tampered, &mut tmeta, &key).is_err());
+        }
+
+        // Wrong secret must also fail authentication.
+        let mut wrong_key = encoded_transmit.contents.to_vec();
+        let mut wmeta = RecvMeta {
+            addr: meta.addr,
+            len: wrong_key.len(),
+            stride: wrong_key.len(),
+            ..RecvMeta::default()
+        };
+        assert!(decrypt_meta_payload(&mut wrong_key, &mut wmeta, &wrong_aead).is_err());
     }
 
     #[test]
     fn encode_empty_and_zero_segment_size_do_not_panic() {
+        let key = aead_key(&TEST_SECRET);
         let empty = Transmit {
             destination: "127.0.0.1:443".parse().expect("socket addr should parse"),
             ecn: None,
@@ -309,7 +375,7 @@ mod tests {
             src_ip: None,
         };
         let mut encoded = Vec::new();
-        let out = encode_transmit(&empty, &TEST_SECRET, &mut encoded);
+        let out = encode_transmit(&empty, &key, &mut encoded);
         assert!(out.contents.is_empty());
         assert!(out.segment_size.is_none());
 
@@ -320,8 +386,8 @@ mod tests {
             segment_size: Some(0),
             src_ip: None,
         };
-        let out = encode_transmit(&zero_seg, &TEST_SECRET, &mut encoded);
-        assert_eq!(out.contents.len(), b"payload".len() + IV_LEN);
+        let out = encode_transmit(&zero_seg, &key, &mut encoded);
+        assert_eq!(out.contents.len(), b"payload".len() + OVERHEAD_LEN);
         assert!(out.segment_size.is_none());
     }
 

@@ -15,11 +15,13 @@ use axum::{
 };
 use pingora_core::listeners::TcpSocketOptions;
 use pingora_core::listeners::tls::Acceptor as TlsAcceptor;
+use pingora_core::protocols::{GetSocketDigest, TcpKeepalive};
 use tokio::sync::RwLock;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use x2rp::api::{self, AppState, GlobalState};
 use x2rp::connector_manager::ConnectorRegistry;
-use x2rp::proxy::{Gateway, ProxyContext, ProxyResource, parse_host_header};
+use x2rp::proxy::{Gateway, ProxyContext, ProxyResource, TlsSni, parse_host_header};
+use x2rp::rate_limit::{ActiveClientLimiter, ClientKey, RateLimiter, client_key};
 use x2rp::{http_middleware, security_headers, static_files, tls, transport};
 
 #[global_allocator]
@@ -230,6 +232,7 @@ async fn run_server() -> anyhow::Result<()> {
     .with_no_client_auth()
     .with_cert_resolver(certs.clone());
     tls_cfg.ignore_client_order = prefer_chacha;
+    tls_cfg.require_ems = true;
 
     let conf = pingora_core::server::configuration::ServerConf {
         threads: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
@@ -243,6 +246,7 @@ async fn run_server() -> anyhow::Result<()> {
         conf,
     );
     server.bootstrap();
+    let redirect_limiter = proxy_ctx.rate_limiter();
     let proxy_app = Arc::new(pingora_proxy::http_proxy(
         &server.configuration,
         Gateway::new(proxy_ctx),
@@ -251,15 +255,23 @@ async fn run_server() -> anyhow::Result<()> {
         "Pingora HTTP Proxy Service".to_string(),
         TlsProxyApp {
             acceptor: TlsAcceptor::from_server_config(Arc::new(tls_cfg)),
+            conns: ActiveClientLimiter::new(2_048, 128),
             inner: proxy_app,
         },
     );
 
+    let edge_keepalive = TcpKeepalive {
+        idle: Duration::from_secs(60),
+        interval: Duration::from_secs(15),
+        count: 4,
+        user_timeout: Duration::from_secs(75),
+    };
     // Probe dual-stack first: Pingora binds later, and a host without IPv6 must fall back.
     match bind_dual_stack_tcp((Ipv6Addr::UNSPECIFIED, 443).into()) {
         Ok(_probe) => {
             let mut options = TcpSocketOptions::default();
             options.ipv6_only = Some(false);
+            options.tcp_keepalive = Some(edge_keepalive);
             http_service.add_tcp_with_settings("[::]:443", options);
             tracing::info!("Proxy listening on [::]:443 (dual-stack)");
         }
@@ -268,7 +280,9 @@ async fn run_server() -> anyhow::Result<()> {
         }
         Err(e) => {
             tracing::warn!("Dual-stack bind failed ({e}), falling back to 0.0.0.0:443");
-            http_service.add_tcp("0.0.0.0:443");
+            let mut options = TcpSocketOptions::default();
+            options.tcp_keepalive = Some(edge_keepalive);
+            http_service.add_tcp_with_settings("0.0.0.0:443", options);
         }
     }
     let redirect_listener = match bind_dual_stack_tcp((Ipv6Addr::UNSPECIFIED, 80).into()) {
@@ -297,7 +311,11 @@ async fn run_server() -> anyhow::Result<()> {
             shutdown_signal: Box::new(WatchShutdown(pingora_shutdown_rx)),
         })
     });
-    tokio::spawn(run_http_redirect(redirect_listener, domain));
+    tokio::spawn(run_http_redirect(
+        redirect_listener,
+        domain,
+        redirect_limiter,
+    ));
 
     let secret = x2rp_proto::obfs::decode_secret_hex(&obfuscation_secret);
     let quic_endpoint =
@@ -396,10 +414,27 @@ fn bind_dual_stack_tcp(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListe
     tokio::net::TcpListener::from_std(socket.into())
 }
 
+/// Captures the negotiated TLS SNI on Pingora's `SslDigestExtension` so the proxy
+/// can verify SNI == `Host`.
+struct SniCapture;
+
+#[async_trait::async_trait]
+impl pingora_core::listeners::TlsAccept for SniCapture {
+    async fn handshake_complete_callback(
+        &self,
+        tls: &pingora_core::protocols::tls::TlsRef,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        tls.server_name()
+            .map(|s| Arc::new(TlsSni(s.to_string())) as _)
+    }
+}
+
 /// Terminates downstream TLS via Pingora's `Acceptor::from_server_config`, so
-/// `ignore_client_order` can be set directly on the `rustls::ServerConfig`.
+/// `ignore_client_order` and `require_ems` can be set directly on `rustls::ServerConfig`,
+/// while enforcing global + per-client concurrency limits and capturing SNI.
 struct TlsProxyApp<A> {
     acceptor: TlsAcceptor,
+    conns: ActiveClientLimiter,
     inner: Arc<A>,
 }
 
@@ -412,13 +447,30 @@ impl<A: pingora_core::apps::ServerApp + Send + Sync + 'static> pingora_core::app
         session: pingora_core::protocols::Stream,
         shutdown: &pingora_core::server::ShutdownWatch,
     ) -> Option<pingora_core::protocols::Stream> {
+        const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
         let Ok(l4) = session
             .into_any()
             .downcast::<pingora_core::protocols::l4::stream::Stream>()
         else {
             return None;
         };
-        match tokio::time::timeout(Duration::from_secs(60), self.acceptor.tls_handshake(*l4)).await
+        let peer_ip = l4
+            .get_socket_digest()
+            .and_then(|d| d.peer_addr()?.as_inet().map(|a| a.ip().to_canonical()));
+        let key = peer_ip.map_or(ClientKey::Unknown, client_key);
+        let Some(_permit) = self.conns.try_acquire(key) else {
+            tracing::debug!("HTTPS :443 concurrency cap reached for {key}");
+            return None;
+        };
+        match tokio::time::timeout(
+            TLS_HANDSHAKE_TIMEOUT,
+            pingora_core::protocols::tls::server::handshake_with_callback(
+                &self.acceptor,
+                *l4,
+                &SniCapture,
+            ),
+        )
+        .await
         {
             Ok(Ok(tls)) => self.inner.process_new(Box::new(tls), shutdown).await,
             Ok(Err(e)) => {
@@ -481,15 +533,20 @@ fn redirect_host(raw: &str, domain: &str) -> Option<String> {
 
 /// Bounded HTTP/1.1 :80 → HTTPS :443 redirect server.
 ///
-/// Enforces a strict header read timeout (5s), 8 KiB header cap, concurrency cap
-/// (256), and `Connection: close` so Slowloris or header-flood attacks cannot hold
-/// sockets or tasks open indefinitely.
-async fn run_http_redirect(listener: tokio::net::TcpListener, domain: String) {
+/// Enforces a strict header read timeout (5s), 8 KiB header cap, global + per-client
+/// concurrency caps (256 / 16), general rate limiting, and `Connection: close` so
+/// Slowloris or header-flood attacks cannot hold sockets or tasks open indefinitely.
+async fn run_http_redirect(
+    listener: tokio::net::TcpListener,
+    domain: String,
+    rate_limiter: Arc<RateLimiter>,
+) {
     const MAX_CONNS: usize = 256;
+    const MAX_CONNS_PER_CLIENT: usize = 16;
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
     const MAX_HEADER_BYTES: usize = 8 * 1024;
 
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
+    let slots = ActiveClientLimiter::new(MAX_CONNS, MAX_CONNS_PER_CLIENT);
     let domain = Arc::new(domain);
 
     loop {
@@ -501,8 +558,13 @@ async fn run_http_redirect(listener: tokio::net::TcpListener, domain: String) {
                 continue;
             }
         };
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            tracing::debug!("HTTP :80 concurrency cap reached; dropping {}", addr.ip());
+        let peer_ip = addr.ip().to_canonical();
+        let key = client_key(peer_ip);
+        if !rate_limiter.general.check(key) {
+            continue;
+        }
+        let Some(permit) = slots.try_acquire(key) else {
+            tracing::debug!("HTTP :80 concurrency cap reached; dropping {peer_ip}");
             continue;
         };
         let domain = Arc::clone(&domain);
@@ -533,7 +595,7 @@ async fn run_http_redirect(listener: tokio::net::TcpListener, domain: String) {
             .await;
 
             let response = match read_res {
-                Ok(Ok(true)) => build_http_redirect_response(&buf, &domain, addr.ip()),
+                Ok(Ok(true)) => build_http_redirect_response(&buf, &domain, peer_ip),
                 Ok(Ok(false)) if !buf.is_empty() => {
                     b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                         .to_vec()

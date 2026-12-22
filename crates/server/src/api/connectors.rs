@@ -261,8 +261,9 @@ pub struct ConnectorSettingsResponse {
 
 /// GET /api/connector/settings: auth check and QUIC obfuscation secret.
 ///
-/// The secret is server-global, shared by all connectors by design: it is DPI
-/// camouflage, not authentication (see `x2rp_proto::obfs`).
+/// The secret is server-global, shared by all connectors by design: it provides
+/// DPI camouflage and pre-QUIC datagram filtering, not per-connector identity
+/// (see `x2rp_proto::obfs`).
 pub async fn connector_get_settings(
     State(state): State<GlobalState>,
     headers: HeaderMap,

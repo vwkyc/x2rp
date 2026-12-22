@@ -1,3 +1,17 @@
 # Pinned so scripts/build.sh finds binaries under target/ whatever a global config says.
 [build]
 target-dir = "target"
+
+[target.x86_64-unknown-linux-musl]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=-Wl,-z,noexecstack",
+]
+
+[target.aarch64-unknown-linux-musl]
+# rustc's aarch64-unknown-linux-musl links self-contained crt1.o (not rcrt1.o), so
+# forcing -static-pie without rcrt1.o leaves R_AARCH64_RELATIVE unrelocated and SIGSEGVs.
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=-Wl,-z,noexecstack",
+]

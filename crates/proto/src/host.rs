@@ -57,12 +57,18 @@ pub fn cmd_status(service: &str) -> io::Result<()> {
         .map(drop)
 }
 
-/// Follow `service`'s journal.
+/// Follow `service`'s journal. Signal termination (e.g. Ctrl-C) is normal;
+/// surface non-zero exit codes so permission or journald errors are not silent.
 pub fn cmd_logs(service: &str) -> io::Result<()> {
-    Command::new("journalctl")
+    let status = Command::new("journalctl")
         .args(["-fu", service, "--no-pager"])
-        .status()
-        .map(drop)
+        .status()?;
+    if !status.success() && status.code().is_some() {
+        return Err(io::Error::other(format!(
+            "journalctl exited with status {status}"
+        )));
+    }
+    Ok(())
 }
 
 /// Cap secret file reads so a misconfigured symlink/FIFO/huge file cannot OOM the process.
