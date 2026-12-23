@@ -323,6 +323,14 @@ impl ProxyResource {
 
 type DnsCacheEntry = (Instant, Arc<[SocketAddr]>);
 
+/// Whether `ip:port` is an allowed non-admin direct (no-connector) upstream:
+/// loopback, RFC 1918, CGNAT/Tailscale (`100.64.0.0/10`), or IPv6 ULA (`fc00::/7`),
+/// excluding loopback [`ADMIN_API_PORT`].
+pub(crate) fn is_allowed_direct_peer(ip: IpAddr, port: u16) -> bool {
+    !(port == ADMIN_API_PORT && x2rp_proto::ssrf::is_local_direct_target_ip(ip))
+        && x2rp_proto::ssrf::is_lan_direct_target_ip(ip)
+}
+
 /// Shared proxy context
 pub struct ProxyContext {
     resources: RwLock<HashMap<String, Arc<ProxyResource>>>,
@@ -672,24 +680,22 @@ impl ProxyHttp for Gateway {
             return Err(Error::new_up(ErrorType::ConnectError));
         };
 
-        // No connector: a same-host origin, and never the local admin API (control plane).
+        // No connector: loopback or private LAN/Tailscale, never the local admin API.
         let is_admin = resource.is_admin();
-        if !is_admin && port == ADMIN_API_PORT {
-            tracing::warn!(
-                "Block origin to admin API port {} for resource {}",
-                ADMIN_API_PORT,
-                resource.subdomain
-            );
-            return Err(Error::new_up(ErrorType::ConnectError));
-        }
 
         // DNS-rebinding / SSRF guard: resolve and validate the target IP.
         let peer_addr = self
             .ctx
-            .resolve_host(host, port, x2rp_proto::ssrf::is_local_direct_target_ip)
+            .resolve_host(host, port, |ip| {
+                if is_admin {
+                    x2rp_proto::ssrf::is_local_direct_target_ip(ip)
+                } else {
+                    is_allowed_direct_peer(ip, port)
+                }
+            })
             .await
             .ok_or_else(|| {
-                tracing::warn!("Block DNS/SSRF: {host} resolves to no allowed IP");
+                tracing::warn!("Block DNS/SSRF: {host}:{port} resolves to no allowed IP");
                 Error::new_up(ErrorType::ConnectError)
             })?;
 

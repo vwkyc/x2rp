@@ -287,7 +287,9 @@ struct CfId {
 impl CloudflareDns {
     fn new(api_token: &str) -> anyhow::Result<Self> {
         let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(x2rp_proto::tls::crypto_provider(
+                x2rp_proto::tls::prefers_chacha20(),
+            ))
             .context("failed to load native root certificates")?
             .https_only()
             .enable_http1()

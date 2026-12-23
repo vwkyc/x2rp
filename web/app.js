@@ -304,9 +304,7 @@ function targetProblem(target, connectorId) {
   if (url.username || url.password) return 'Target must not include embedded credentials';
   if ((url.pathname && url.pathname !== '/') || url.search || url.hash)
     return 'The target is an origin only: no path or query';
-  if (!connectorId && !isThisHost(url.hostname))
-    return 'Without a connector the target must be on this server (127.0.0.1, ::1 or localhost).';
-  if (!connectorId && url.port === '8800')
+  if (!connectorId && isThisHost(url.hostname) && url.port === '8800')
     return 'Port 8800 is reserved for the admin API.';
   // A connector reaches the origin over plain TCP.
   if (connectorId && url.protocol !== 'http:') return 'Targets behind a connector must use http://';
@@ -318,7 +316,7 @@ function syncOriginHints() {
   pick('#route-origin').placeholder = viaConnector ? 'http://192.168.1.20:8080' : 'http://127.0.0.1:8080';
   pick('#route-origin-help').textContent = viaConnector
     ? 'An address the connector can reach on its network.'
-    : 'A service on this server: 127.0.0.1, ::1 or localhost.';
+    : 'A service on this server or private LAN/Tailscale.';
 }
 
 pick('#route-via').addEventListener('change', syncOriginHints);

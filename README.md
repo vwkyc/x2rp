@@ -33,7 +33,7 @@ terminates TLS 1.2 (requiring Extended Master Secret) and TLS 1.3 on TCP 443
 with strict SNI matching `<domain>` and `*.<domain>`, enforces `SNI == Host`
 (`421`), caps URI length (`414`) and request header sizes (`431`), bounds
 global and per-client connection concurrency, and routes each request by `Host`
-to a loopback origin or a connector; missing or malformed `Host` headers get
+to a local/LAN origin or a connector; missing or malformed `Host` headers get
 `400` and unknown hosts get `404`. TCP 80 enforces bounded global and per-client
 connection limits, general rate limiting, and header limits, redirects the
 domain and its single-label subdomains to HTTPS with `Connection: close`, and
@@ -124,11 +124,13 @@ Connector tokens are 256-bit random values, stored as SHA-256 hashes and
 shown once. Regenerating a token or deleting the connector ends its live
 session.
 
-Upstream addresses are checked where they are dialled. Routes on the server
-must resolve to loopback, rechecked on every connection so DNS rebinding
-cannot redirect them. Connectors refuse link-local, multicast, broadcast and
-cloud metadata addresses (AWS, GCP, Azure, Alibaba, Oracle), including their
-IPv4-mapped and NAT64 forms.
+Upstream addresses are checked where they are dialled. Direct routes on the
+server must resolve to loopback, RFC 1918 private LANs, CGNAT/Tailscale
+(`100.64.0.0/10`) or IPv6 ULA (`fc00::/7`), rechecked on every connection so
+DNS rebinding cannot redirect them, while blocking public IPs, NAT64, loopback
+port 8800 and all restricted ranges below. Both direct routes and connectors
+refuse link-local, multicast, broadcast and cloud metadata addresses (AWS,
+GCP, Azure, Alibaba, Oracle), including their IPv4-mapped and NAT64 forms.
 
 State, the TLS key and the ACME account are written with mode 0600, and the
 server refuses to load them if their permissions are wider than 0600 or they
@@ -143,7 +145,7 @@ The HTTPS proxy runs on its own work-stealing runtime with one thread per
 available CPU, each thread serving many connections concurrently; the QUIC
 endpoint and admin API run on a separate runtime. Routes, parsed allowlists,
 rate limiter state and a 60 second DNS cache are held in memory, so serving a
-request involves no file or database lookups, and requests to loopback
+request involves no file or database lookups, and requests to direct
 origins reuse pooled keep-alive connections.
 
 Relayed connections open a stream on the connector's existing QUIC
@@ -211,7 +213,7 @@ A route maps `<subdomain>.<domain>` to an origin with no path or query:
 
 | Via       | Upstream                                                            |
 |-----------|---------------------------------------------------------------------|
-| This host | `http(s)://` on loopback (`127.0.0.1`, `::1`, `localhost`), except port 8800 |
+| This host | `http(s)://` on loopback or private LAN/Tailscale (RFC 1918, `100.64.0.0/10`, ULA), except loopback port 8800 |
 | Connector | `http://` to any address the connector can reach                    |
 
 IPv6 literals go in brackets, e.g. `http://[::1]:8080`. A subdomain is a

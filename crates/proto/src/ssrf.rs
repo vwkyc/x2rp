@@ -8,6 +8,23 @@ pub fn is_local_direct_target_ip(ip: IpAddr) -> bool {
     ip.to_canonical().is_loopback()
 }
 
+/// Returns true for loopback, RFC 1918 private LAN, CGNAT/Tailscale (`100.64.0.0/10`),
+/// and IPv6 ULA (`fc00::/7`) targets, including IPv4-mapped forms.
+/// Addresses rejected by [`is_strictly_dangerous_ip`] and NAT64 stay rejected.
+pub fn is_lan_direct_target_ip(ip: IpAddr) -> bool {
+    if is_strictly_dangerous_ip(ip) {
+        return false;
+    }
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    }
+}
+
 /// Blocks link-local, unspecified/0/8, multicast/broadcast, local NAT64, and metadata IPs
 /// even when private LAN targets are permitted.
 pub fn is_strictly_dangerous_ip(ip: IpAddr) -> bool {
@@ -74,6 +91,42 @@ mod tests {
             "::7f00:1",
         ] {
             assert!(!is_local_direct_target_ip(ip(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn lan_direct_target_allows_private_lan_and_blocks_public_and_metadata() {
+        for ok in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.20",
+            "::ffff:192.168.1.20",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::ffff:100.64.1.20",
+            "fc00::1",
+            "fd7a:115c:a1e0::1",
+        ] {
+            assert!(is_lan_direct_target_ip(ip(ok)), "{ok}");
+        }
+        for bad in [
+            "1.1.1.1",
+            "100.63.255.255",
+            "100.128.0.0",
+            "2606:4700:4700::1111",
+            "169.254.169.254",
+            "fe80::1",
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+            "64:ff9b::c0a8:0101",
+            "::c0a8:0101",
+        ] {
+            assert!(!is_lan_direct_target_ip(ip(bad)), "{bad}");
         }
     }
 

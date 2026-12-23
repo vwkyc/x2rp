@@ -5,9 +5,9 @@ use axum::{
 use http::HeaderMap;
 use serde::Deserialize;
 use std::net::IpAddr;
-use x2rp_proto::ssrf::{is_local_direct_target_ip, is_strictly_dangerous_ip};
+use x2rp_proto::ssrf::is_strictly_dangerous_ip;
 
-use crate::proxy::{ADMIN_API_PORT, DNS_LOOKUP_TIMEOUT, ProxyResource};
+use crate::proxy::{DNS_LOOKUP_TIMEOUT, ProxyResource, is_allowed_direct_peer};
 use crate::rate_limit::validate_route_rate_limit;
 
 use super::{GlobalState, Resource, is_valid_label, random_hex, verify_admin, verify_admin_read};
@@ -61,15 +61,13 @@ fn parse_allowlist(entries: &[String]) -> Result<Vec<String>, http::StatusCode> 
         })
 }
 
-/// SSRF protection for targets on **this host** (no connector): every resolved
-/// address must be loopback. [`ADMIN_API_PORT`] is the local admin API and must
-/// never be published. Resolving to nothing fails: tokio's `lookup_host` may
-/// succeed with an empty iterator, and an empty allow-all would be a bypass.
+/// SSRF protection for direct targets (no connector): every resolved address
+/// must pass [`is_allowed_direct_peer`] (loopback or private LAN/Tailscale,
+/// never loopback admin API port). Resolving to nothing fails: tokio's
+/// `lookup_host` may succeed with an empty iterator, and an empty allow-all
+/// would be a bypass.
 async fn check_ssrf_local(host: &str, port: u16) -> Result<(), &'static str> {
     const UNRESOLVED: &str = "Target hostname could not be resolved";
-    if port == ADMIN_API_PORT {
-        return Err("Targets on this host must not use the local admin API port");
-    }
     // A literal IP parses without a DNS query.
     let Ok(Ok(addrs)) =
         tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port))).await
@@ -82,13 +80,11 @@ async fn check_ssrf_local(host: &str, port: u16) -> Result<(), &'static str> {
     }
     if addrs
         .iter()
-        .all(|addr| is_local_direct_target_ip(addr.ip()))
+        .all(|addr| is_allowed_direct_peer(addr.ip(), port))
     {
         Ok(())
     } else {
-        Err(
-            "Targets without a connector must be on this host (127.0.0.1 / ::1 / localhost); use a connector for LAN or remote services",
-        )
+        Err("Target is not an allowed direct origin (or uses the local admin API port)")
     }
 }
 
@@ -366,13 +362,14 @@ mod tests {
     /// silently changes what *either* endpoint accepts.
     #[tokio::test]
     async fn validate_target_enforces_shape_and_ssrf() {
-        // No connector is a same-host reverse proxy; with one, the LAN.
+        // Direct targets admit loopback and private LAN/Tailscale; public IPs stay blocked.
         assert!(validate_target("http://127.0.0.1:8080", None).await.is_ok());
         assert!(
             validate_target("http://192.168.1.10:8080", None)
                 .await
-                .is_err()
+                .is_ok()
         );
+        assert!(validate_target("http://1.1.1.1:80", None).await.is_err());
         assert!(
             validate_target("http://192.168.1.10:8080", Some("c"))
                 .await
@@ -418,16 +415,19 @@ mod tests {
         assert!(validate_target("http://127.0.0.1:0", None).await.is_err());
     }
 
-    /// "Same-host reverse proxy" versus "LAN via connector". Literal IPs only (no
-    /// lookup), so this asserts policy rather than DNS.
+    /// Direct (loopback / private LAN) versus connector targets. Literal IPs only
+    /// (no lookup), so this asserts policy rather than DNS.
     #[tokio::test]
     async fn ssrf_gates_admit_only_their_own_address_class() {
         assert!(check_ssrf_local("127.0.0.1", 8080).await.is_ok());
         assert!(check_ssrf_local("::1", 8080).await.is_ok());
-        assert!(check_ssrf_local("192.168.1.10", 8080).await.is_err());
+        assert!(check_ssrf_local("192.168.1.10", 8080).await.is_ok());
+        assert!(check_ssrf_local("100.64.1.20", 80).await.is_ok());
         assert!(check_ssrf_local("1.1.1.1", 80).await.is_err());
-        // The admin API is never a publishable origin, loopback or not.
+        assert!(check_ssrf_local("100.100.100.200", 80).await.is_err());
+        // Loopback admin API is never publishable; port 8800 on another LAN host is.
         assert!(check_ssrf_local("127.0.0.1", 8800).await.is_err());
+        assert!(check_ssrf_local("192.168.1.10", 8800).await.is_ok());
 
         assert!(check_ssrf_strict("192.168.1.10").is_ok());
         assert!(check_ssrf_strict("10.0.0.5").is_ok());
@@ -437,7 +437,7 @@ mod tests {
         assert!(check_ssrf_strict("64:ff9b::a9fe:a9fe").is_err());
     }
 
-    /// A name on this host that resolves to nothing must fail closed.
+    /// A name that resolves to nothing must fail closed.
     #[tokio::test]
     async fn unresolvable_local_target_is_denied() {
         assert!(check_ssrf_local("invalid.invalid", 443).await.is_err());
