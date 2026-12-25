@@ -30,8 +30,10 @@ the server binary, and loads no external resources.
 
 The edge is built on [Pingora](https://github.com/cloudflare/pingora). It
 terminates TLS 1.2 (requiring Extended Master Secret) and TLS 1.3 on TCP 443
-with strict SNI matching `<domain>` and `*.<domain>`, enforces `SNI == Host`
-(`421`), caps URI length (`414`) and request header sizes (`431`), bounds
+with ALPN negotiating HTTP/2 (`h2`, 100 concurrent streams, 60 s idle timeout,
+10 s preface timeout) and automatic HTTP/1.1 fallback (upstreams stay HTTP/1.1).
+It enforces strict SNI matching `<domain>` and `*.<domain>`, `SNI == Host`
+(`421`), URI length (`414`) and request header size (`431`) caps,
 global and per-client connection concurrency, and routes each request by `Host`
 to a local/LAN origin or a connector; missing or malformed `Host` headers get
 `400` and unknown hosts get `404`. TCP 80 enforces bounded global and per-client
@@ -251,7 +253,7 @@ connector cannot be deleted while routes use it.
 
 | Port           | Purpose                                             |
 |----------------|-----------------------------------------------------|
-| TCP 443        | HTTPS proxy, admin console, WebSocket connector transport |
+| TCP 443        | HTTPS (HTTP/2 + HTTP/1.1) proxy, admin console, WebSocket connector transport |
 | UDP 443        | QUIC connector transport                            |
 | TCP 80         | Redirect to HTTPS; always bound, but exposing it is optional since certificates use DNS-01 |
 | 127.0.0.1:8800 | Admin API (loopback only)                           |

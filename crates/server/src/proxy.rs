@@ -124,6 +124,18 @@ fn default_fail_status_code(e: &Error) -> u16 {
     }
 }
 
+/// Routing host as sent by the client: `Host` header, or HTTP/2 `:authority` when
+/// `Host` is absent (Pingora already rejects conflicting HTTP/2 `:authority`/`Host`).
+fn request_host_raw(req: &RequestHeader) -> Option<&str> {
+    if let Some(host) = req.headers.get(header::HOST) {
+        return host.to_str().ok();
+    }
+    if req.version == http::Version::HTTP_2 {
+        return req.uri.authority().map(http::uri::Authority::as_str);
+    }
+    None
+}
+
 /// `client METHOD host/path` for a log line (omits query strings to avoid leaking
 /// tokens/secrets into INFO access logs), formatted only if emitted.
 struct RequestLine<'a>(&'a Session, Option<IpAddr>);
@@ -131,12 +143,7 @@ struct RequestLine<'a>(&'a Session, Option<IpAddr>);
 impl std::fmt::Display for RequestLine<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let req = self.0.req_header();
-        let host = req
-            .headers
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .or_else(|| req.uri.authority().map(http::uri::Authority::as_str))
-            .unwrap_or("-");
+        let host = request_host_raw(req).unwrap_or("-");
         match self.1 {
             Some(ip) => write!(f, "{ip} {} {host}{}", req.method, req.uri.path()),
             None => write!(f, "unknown {} {host}{}", req.method, req.uri.path()),
@@ -180,9 +187,46 @@ async fn send_error_response(
     // Tell Pingora to close the downstream connection (a manual `Connection: close`
     // header is overwritten by Pingora's HTTP/1 `prepare_response_header`).
     session.set_keepalive(None);
-    session.write_response_header(Box::new(resp), false).await?;
-    session.write_response_body(Some(body), true).await?;
+    // RFC 9110 section 9.3.2 / RFC 9113 section 8.1.1: never send a body on HEAD.
+    let send_body = session.req_header().method != http::Method::HEAD;
+    session
+        .write_response_header(Box::new(resp), !send_body)
+        .await?;
+    if send_body {
+        session.write_response_body(Some(body), true).await?;
+    }
     Ok(true)
+}
+
+/// Coalesce split HTTP/2 `cookie:` headers into one `Cookie:` header for
+/// HTTP/1.1 upstreams (RFC 9113 section 8.2.3).
+fn coalesce_upstream_cookies(upstream_request: &mut RequestHeader) {
+    if upstream_request
+        .headers
+        .get_all(header::COOKIE)
+        .iter()
+        .nth(1)
+        .is_none()
+    {
+        return;
+    }
+    let mut combined = Vec::new();
+    for val in upstream_request.headers.get_all(header::COOKIE) {
+        let bytes = val.as_bytes().trim_ascii();
+        if bytes.is_empty() {
+            continue;
+        }
+        if !combined.is_empty() {
+            combined.extend_from_slice(b"; ");
+        }
+        combined.extend_from_slice(bytes);
+    }
+    upstream_request.remove_header(&header::COOKIE);
+    if !combined.is_empty()
+        && let Ok(value) = http::HeaderValue::from_bytes(&combined)
+    {
+        let _ = upstream_request.insert_header(header::COOKIE, value);
+    }
 }
 
 /// Canonical IP of the peer (v4-mapped v6 reduced to v4) so rate limits and
@@ -512,11 +556,7 @@ impl ProxyHttp for Gateway {
         }
 
         let req_header = session.req_header();
-        let parsed_host = req_header
-            .headers
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .or_else(|| req_header.uri.authority().map(http::uri::Authority::as_str))
+        let parsed_host = request_host_raw(req_header)
             .and_then(parse_host_header)
             .map(str::to_ascii_lowercase);
 
@@ -755,12 +795,12 @@ impl ProxyHttp for Gateway {
         upstream_request.insert_header("X-Forwarded-Proto", "https")?;
         upstream_request.insert_header("X-Forwarded-Port", "443")?;
         upstream_request.insert_header("X-Request-Id", &ctx.request_id)?;
-        // Forward the canonical routing host; only rebuild `Host` if a `:port` was sent.
+        // Forward the canonical routing host; rebuild `Host` if missing or carrying `:port`.
         if !ctx.host.is_empty() {
             if upstream_request
                 .headers
                 .get(header::HOST)
-                .is_some_and(|v| v.as_bytes().contains(&b':'))
+                .is_none_or(|v| v.as_bytes().contains(&b':'))
             {
                 upstream_request.insert_header(header::HOST, &ctx.host)?;
             }
@@ -768,6 +808,7 @@ impl ProxyHttp for Gateway {
         } else {
             upstream_request.remove_header("X-Forwarded-Host");
         }
+        coalesce_upstream_cookies(upstream_request);
 
         // One tunnel per request: pooled, an idle one would hold a connector stream
         // slot, so have the origin close it after this response. Require a real upgrade
@@ -995,5 +1036,27 @@ mod tests {
                 .is_none(),
             "a cached address must still pass the caller's policy"
         );
+    }
+
+    #[test]
+    fn http1_hostless_rejected_and_split_cookies_coalesce() {
+        let mut req = RequestHeader::build("GET", b"/index.html", None).unwrap();
+        req.set_version(http::Version::HTTP_11);
+        req.set_uri("https://app.example.com/index.html".parse().unwrap());
+        assert_eq!(request_host_raw(&req), None);
+
+        req.set_version(http::Version::HTTP_2);
+        assert_eq!(request_host_raw(&req), Some("app.example.com"));
+
+        req.append_header(header::COOKIE, "a=1").unwrap();
+        req.append_header(header::COOKIE, "b=2").unwrap();
+        coalesce_upstream_cookies(&mut req);
+        let cookies: Vec<&str> = req
+            .headers
+            .get_all(header::COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, vec!["a=1; b=2"]);
     }
 }

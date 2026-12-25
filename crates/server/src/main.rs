@@ -1,7 +1,9 @@
 //! x2rp server
 
 use std::net::{Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::{
@@ -15,7 +17,13 @@ use axum::{
 };
 use pingora_core::listeners::TcpSocketOptions;
 use pingora_core::listeners::tls::Acceptor as TlsAcceptor;
-use pingora_core::protocols::{GetSocketDigest, TcpKeepalive};
+use pingora_core::protocols::raw_connect::ProxyDigest;
+use pingora_core::protocols::tls::{SslDigest, TlsRef};
+use pingora_core::protocols::{
+    ALPN, GetProxyDigest, GetSocketDigest, GetTimingDigest, Peek, Shutdown, SocketDigest, Ssl,
+    TcpKeepalive, TimingDigest, UniqueID, UniqueIDType,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::RwLock;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use x2rp::api::{self, AppState, GlobalState};
@@ -224,15 +232,7 @@ async fn run_server() -> anyhow::Result<()> {
     // Shared by the HTTPS and QUIC listeners; a renewal swaps it in place.
     let certs = tls::CertStore::load(tls::CERT_FILE, tls::KEY_FILE, &domain)
         .map_err(|e| e.context("TLS certificate could not be loaded"))?;
-    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        x2rp_proto::tls::crypto_provider(prefer_chacha),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
-    .map_err(|e| anyhow::anyhow!("TLS config error: {e}"))?
-    .with_no_client_auth()
-    .with_cert_resolver(certs.clone());
-    tls_cfg.ignore_client_order = prefer_chacha;
-    tls_cfg.require_ems = true;
+    let tls_cfg = build_downstream_tls_config(certs.clone(), prefer_chacha)?;
 
     let conf = pingora_core::server::configuration::ServerConf {
         threads: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
@@ -247,15 +247,13 @@ async fn run_server() -> anyhow::Result<()> {
     );
     server.bootstrap();
     let redirect_limiter = proxy_ctx.rate_limiter();
-    let proxy_app = Arc::new(pingora_proxy::http_proxy(
-        &server.configuration,
-        Gateway::new(proxy_ctx),
-    ));
+    let proxy_app = build_http_proxy(&server.configuration, Gateway::new(proxy_ctx));
     let mut http_service = pingora_core::services::listening::Service::new(
         "Pingora HTTP Proxy Service".to_string(),
         TlsProxyApp {
             acceptor: TlsAcceptor::from_server_config(Arc::new(tls_cfg)),
             conns: ActiveClientLimiter::new(2_048, 128),
+            h2_preface_timeout: H2_PREFACE_TIMEOUT,
             inner: proxy_app,
         },
     );
@@ -414,15 +412,219 @@ fn bind_dual_stack_tcp(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListe
     tokio::net::TcpListener::from_std(socket.into())
 }
 
-/// Captures the negotiated TLS SNI on Pingora's `SslDigestExtension` so the proxy
-/// can verify SNI == `Host`.
+fn build_downstream_tls_config(
+    certs: Arc<dyn rustls::server::ResolvesServerCert>,
+    prefer_chacha: bool,
+) -> anyhow::Result<rustls::ServerConfig> {
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        x2rp_proto::tls::crypto_provider(prefer_chacha),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+    .map_err(|e| anyhow::anyhow!("TLS config error: {e}"))?
+    .with_no_client_auth()
+    .with_cert_resolver(certs);
+    tls_cfg.ignore_client_order = prefer_chacha;
+    tls_cfg.require_ems = true;
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tls_cfg)
+}
+
+fn build_http_proxy(
+    conf: &Arc<pingora_core::server::configuration::ServerConf>,
+    proxy: Gateway,
+) -> Arc<pingora_proxy::HttpProxy<Gateway>> {
+    let mut proxy_app = pingora_proxy::http_proxy(conf, proxy);
+    // Keep Pingora's RFC 9113 defaults (100 concurrent streams, 64 KiB header list),
+    // and bound send buffers and receive windows for small VPSes.
+    let mut h2_opts = pingora_core::protocols::http::v2::server::default_h2_options();
+    h2_opts
+        .initial_window_size(128 * 1024)
+        .initial_connection_window_size(512 * 1024)
+        .max_send_buffer_size(256 * 1024);
+    proxy_app.h2_options = Some(h2_opts);
+    let mut server_opts = pingora_core::apps::HttpServerOptions::default();
+    server_opts.h2_idle_timeout = Some(Duration::from_secs(60));
+    proxy_app.server_options = Some(server_opts);
+    Arc::new(proxy_app)
+}
+
+/// Length of the HTTP/2 client connection preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`).
+const H2_PREFACE_LEN: usize = 24;
+/// Deadline for an ALPN `h2` peer to complete the HTTP/2 preface handshake.
+/// Pingora 0.9.1 runs `h2::server::handshake` before `h2_idle_timeout` starts
+/// (`cloudflare/pingora#1028`), so without this a silent peer pins a slot indefinitely.
+const H2_PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Wraps an ALPN `h2` TLS stream to enforce a deadline on the 24-byte HTTP/2
+/// connection preface (`cloudflare/pingora#1028`).
+#[derive(Debug)]
+struct H2PrefaceTimeoutStream<S> {
+    inner: S,
+    preface_remaining: usize,
+    preface_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> H2PrefaceTimeoutStream<S> {
+    fn new(inner: S, timeout: Duration) -> Self {
+        Self {
+            inner,
+            preface_remaining: H2_PREFACE_LEN,
+            preface_deadline: Some(Box::pin(tokio::time::sleep(timeout))),
+        }
+    }
+
+    fn map_pending<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if poll.is_pending()
+            && let Some(deadline) = self.preface_deadline.as_mut()
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            self.preface_deadline = None;
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP/2 preface handshake timeout",
+            )));
+        }
+        poll
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for H2PrefaceTimeoutStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let res = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && this.preface_remaining > 0 {
+            let read = buf.filled().len() - before;
+            this.preface_remaining = this.preface_remaining.saturating_sub(read);
+            if this.preface_remaining == 0 {
+                this.preface_deadline = None;
+            }
+        }
+        this.map_pending(cx, res)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for H2PrefaceTimeoutStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.map_pending(cx, res)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.inner).poll_flush(cx);
+        this.map_pending(cx, res)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.map_pending(cx, res)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: Shutdown + Send> Shutdown for H2PrefaceTimeoutStream<S> {
+    async fn shutdown(&mut self) {
+        self.inner.shutdown().await;
+    }
+}
+
+impl<S: UniqueID> UniqueID for H2PrefaceTimeoutStream<S> {
+    fn id(&self) -> UniqueIDType {
+        self.inner.id()
+    }
+}
+
+impl<S: Ssl> Ssl for H2PrefaceTimeoutStream<S> {
+    fn get_ssl(&self) -> Option<&TlsRef> {
+        self.inner.get_ssl()
+    }
+
+    fn get_ssl_digest(&self) -> Option<Arc<SslDigest>> {
+        self.inner.get_ssl_digest()
+    }
+
+    fn selected_alpn_proto(&self) -> Option<ALPN> {
+        self.inner.selected_alpn_proto()
+    }
+}
+
+impl<S: GetTimingDigest> GetTimingDigest for H2PrefaceTimeoutStream<S> {
+    fn get_timing_digest(&self) -> Vec<Option<TimingDigest>> {
+        self.inner.get_timing_digest()
+    }
+
+    fn get_read_pending_time(&self) -> Duration {
+        self.inner.get_read_pending_time()
+    }
+
+    fn get_write_pending_time(&self) -> Duration {
+        self.inner.get_write_pending_time()
+    }
+}
+
+impl<S: GetProxyDigest> GetProxyDigest for H2PrefaceTimeoutStream<S> {
+    fn get_proxy_digest(&self) -> Option<Arc<ProxyDigest>> {
+        self.inner.get_proxy_digest()
+    }
+
+    fn set_proxy_digest(&mut self, digest: ProxyDigest) {
+        self.inner.set_proxy_digest(digest);
+    }
+}
+
+impl<S: GetSocketDigest> GetSocketDigest for H2PrefaceTimeoutStream<S> {
+    fn get_socket_digest(&self) -> Option<Arc<SocketDigest>> {
+        self.inner.get_socket_digest()
+    }
+
+    fn set_socket_digest(&mut self, socket_digest: SocketDigest) {
+        self.inner.set_socket_digest(socket_digest);
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: Peek + Send> Peek for H2PrefaceTimeoutStream<S> {
+    async fn try_peek(&mut self, buf: &mut [u8]) -> std::io::Result<bool> {
+        self.inner.try_peek(buf).await
+    }
+}
+
+/// Captures the negotiated TLS SNI on Pingora's `SslDigestExtension` so HTTP/1.1
+/// and HTTP/2 requests can verify SNI == `Host`.
 struct SniCapture;
 
 #[async_trait::async_trait]
 impl pingora_core::listeners::TlsAccept for SniCapture {
     async fn handshake_complete_callback(
         &self,
-        tls: &pingora_core::protocols::tls::TlsRef,
+        tls: &TlsRef,
     ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         tls.server_name()
             .map(|s| Arc::new(TlsSni(s.to_string())) as _)
@@ -430,11 +632,13 @@ impl pingora_core::listeners::TlsAccept for SniCapture {
 }
 
 /// Terminates downstream TLS via Pingora's `Acceptor::from_server_config`, so
-/// `ignore_client_order` and `require_ems` can be set directly on `rustls::ServerConfig`,
-/// while enforcing global + per-client concurrency limits and capturing SNI.
+/// `ignore_client_order`, `require_ems`, and ALPN can be set directly on
+/// `rustls::ServerConfig`, while enforcing global + per-client concurrency limits,
+/// capturing SNI, and guarding ALPN `h2` streams with a preface timeout.
 struct TlsProxyApp<A> {
     acceptor: TlsAcceptor,
     conns: ActiveClientLimiter,
+    h2_preface_timeout: Duration,
     inner: Arc<A>,
 }
 
@@ -472,7 +676,15 @@ impl<A: pingora_core::apps::ServerApp + Send + Sync + 'static> pingora_core::app
         )
         .await
         {
-            Ok(Ok(tls)) => self.inner.process_new(Box::new(tls), shutdown).await,
+            Ok(Ok(tls)) => {
+                let stream: pingora_core::protocols::Stream =
+                    if matches!(tls.selected_alpn_proto(), Some(ALPN::H2)) {
+                        Box::new(H2PrefaceTimeoutStream::new(tls, self.h2_preface_timeout))
+                    } else {
+                        Box::new(tls)
+                    };
+                self.inner.process_new(stream, shutdown).await
+            }
             Ok(Err(e)) => {
                 tracing::debug!("Downstream TLS handshake error: {e}");
                 None
@@ -757,5 +969,307 @@ mod tests {
             accepted.nodelay().expect("nodelay"),
             "admin/WSS listener must enable TCP_NODELAY"
         );
+    }
+
+    #[tokio::test]
+    async fn downstream_http2_alpn_host_cookies_head_sni_and_preface_timeout() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+
+        use pingora_core::apps::ServerApp;
+        use pingora_core::server::configuration::ServerConf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = x2rp_proto::tls::crypto_provider(false).install_default();
+
+        fn write_frame(w: &mut impl Write, ty: u8, flags: u8, sid: u32, payload: &[u8]) {
+            let l = payload.len();
+            let hdr = [
+                ((l >> 16) & 0xff) as u8,
+                ((l >> 8) & 0xff) as u8,
+                (l & 0xff) as u8,
+                ty,
+                flags,
+                ((sid >> 24) & 0x7f) as u8,
+                ((sid >> 16) & 0xff) as u8,
+                ((sid >> 8) & 0xff) as u8,
+                (sid & 0xff) as u8,
+            ];
+            w.write_all(&hdr).unwrap();
+            w.write_all(payload).unwrap();
+            w.flush().unwrap();
+        }
+
+        fn send_headers(w: &mut impl Write, sid: u32, fields: &[(&str, &str)]) {
+            let mut block = Vec::new();
+            for (k, v) in fields {
+                block.push(0x00);
+                block.push(k.len() as u8);
+                block.extend_from_slice(k.as_bytes());
+                block.push(v.len() as u8);
+                block.extend_from_slice(v.as_bytes());
+            }
+            write_frame(w, 0x01, 0x05, sid, &block);
+        }
+
+        fn read_frame(r: &mut impl Read) -> (u8, u8, u32, Vec<u8>) {
+            let mut hdr = [0u8; 9];
+            r.read_exact(&mut hdr).unwrap();
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                r.read_exact(&mut payload).unwrap();
+            }
+            (hdr[3], hdr[4], sid, payload)
+        }
+
+        fn read_response(
+            tls: &mut rustls::Stream<'_, rustls::ClientConnection, std::net::TcpStream>,
+            target_sid: u32,
+        ) -> (Option<u8>, Vec<u8>) {
+            let (mut first_hdr, mut body) = (None, Vec::new());
+            loop {
+                let (ty, flags, sid, payload) = read_frame(tls);
+                if ty == 0x04 && flags == 0x00 {
+                    write_frame(tls, 0x04, 0x01, 0, &[]);
+                    continue;
+                }
+                if sid != target_sid {
+                    continue;
+                }
+                if ty == 0x01 && first_hdr.is_none() {
+                    first_hdr = payload.first().copied();
+                } else if ty == 0x00 {
+                    body.extend_from_slice(&payload);
+                }
+                if (ty == 0x00 || ty == 0x01) && (flags & 0x01) != 0 {
+                    return (first_hdr, body);
+                }
+            }
+        }
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let captured = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let cap_srv = Arc::clone(&captured);
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                let cap = Arc::clone(&cap_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await
+                        && n > 0
+                    {
+                        cap.lock()
+                            .await
+                            .push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["*.example.com".into()]).unwrap();
+        let (cert_path, key_path) = (
+            tmp.path().join("fullchain.pem"),
+            tmp.path().join("privkey.pem"),
+        );
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &key_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let store = tls::CertStore::load(
+            cert_path.to_str().unwrap(),
+            key_path.to_str().unwrap(),
+            "example.com",
+        )
+        .unwrap();
+
+        let proxy_ctx = Arc::new(ProxyContext::new("example.com", Arc::default()));
+        proxy_ctx.set_resource(ProxyResource::from_resource(&api::Resource {
+            id: "r1".into(),
+            subdomain: "app".into(),
+            target: format!("http://{upstream_addr}"),
+            enabled: true,
+            connector_id: None,
+            allowed_client_cidrs: Vec::new(),
+            rate_limit_rpm: None,
+            rate_limit_burst: None,
+        }));
+
+        let conf = Arc::new(ServerConf::default());
+        let app = Arc::new(TlsProxyApp {
+            acceptor: TlsAcceptor::from_server_config(Arc::new(
+                build_downstream_tls_config(store, false).unwrap(),
+            )),
+            conns: ActiveClientLimiter::new(64, 16),
+            h2_preface_timeout: Duration::from_millis(150),
+            inner: build_http_proxy(&conf, Gateway::new(proxy_ctx)),
+        });
+
+        let edge = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge.local_addr().unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = edge.accept().await.unwrap();
+                let digest = SocketDigest::from_raw_fd(tcp.as_raw_fd());
+                let mut stream = pingora_core::protocols::l4::stream::Stream::from(tcp);
+                stream.set_socket_digest(digest);
+                let _ = app.process_new(Box::new(stream), &shutdown_rx).await;
+            }
+        });
+
+        let cert_der = cert.cert.der().clone();
+        tokio::task::spawn_blocking(move || {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert_der).unwrap();
+            let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let client_cfg = Arc::new(client_cfg);
+
+            // Connection 1: full H2 handshake, :authority -> Host, coalesced cookies, 421, HEAD.
+            {
+                let mut tcp = std::net::TcpStream::connect(edge_addr).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let sni = rustls::pki_types::ServerName::try_from("app.example.com").unwrap();
+                let mut conn = rustls::ClientConnection::new(Arc::clone(&client_cfg), sni).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+                tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+                write_frame(&mut tls, 0x04, 0x00, 0, &[]);
+                assert_eq!(tls.conn.alpn_protocol(), Some(&b"h2"[..]));
+
+                let (ty, flags, sid, settings_payload) = read_frame(&mut tls);
+                assert_eq!((ty, flags, sid), (0x04, 0x00, 0));
+                let settings: Vec<(u16, u32)> = settings_payload
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .map(|c| {
+                        (
+                            u16::from_be_bytes([c[0], c[1]]),
+                            u32::from_be_bytes([c[2], c[3], c[4], c[5]]),
+                        )
+                    })
+                    .collect();
+                assert!(settings.contains(&(0x03, 100)), "settings={settings:?}");
+                assert!(
+                    settings.contains(&(0x04, 128 * 1024)),
+                    "settings={settings:?}"
+                );
+                write_frame(&mut tls, 0x04, 0x01, 0, &[]);
+
+                send_headers(
+                    &mut tls,
+                    1,
+                    &[
+                        (":method", "GET"),
+                        (":scheme", "https"),
+                        (":authority", "app.example.com"),
+                        (":path", "/hello"),
+                        ("cookie", "a=1"),
+                        ("cookie", "b=2"),
+                    ],
+                );
+                let (hdr1, body1) = read_response(&mut tls, 1);
+                assert_eq!(hdr1, Some(0x88));
+                assert_eq!(body1, b"ok");
+
+                send_headers(
+                    &mut tls,
+                    3,
+                    &[
+                        (":method", "GET"),
+                        (":scheme", "https"),
+                        (":authority", "other.example.com"),
+                        (":path", "/hello"),
+                    ],
+                );
+                let (_, body3) = read_response(&mut tls, 3);
+                assert!(String::from_utf8_lossy(&body3).contains("Misdirected Request"));
+
+                send_headers(
+                    &mut tls,
+                    5,
+                    &[
+                        (":method", "HEAD"),
+                        (":scheme", "https"),
+                        (":authority", "other.example.com"),
+                        (":path", "/hello"),
+                    ],
+                );
+                let (_, body5) = read_response(&mut tls, 5);
+                assert!(body5.is_empty(), "HEAD error must not send DATA frames");
+            }
+
+            // Connection 2: ALPN h2 peer that never sends the preface must time out.
+            let mut silent_tcp = std::net::TcpStream::connect(edge_addr).unwrap();
+            silent_tcp
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let sni2 = rustls::pki_types::ServerName::try_from("app.example.com").unwrap();
+            let mut conn2 = rustls::ClientConnection::new(client_cfg, sni2).unwrap();
+            conn2.complete_io(&mut silent_tcp).unwrap();
+            assert_eq!(conn2.alpn_protocol(), Some(&b"h2"[..]));
+            let mut tls2 = rustls::Stream::new(&mut conn2, &mut silent_tcp);
+            let mut scratch = [0u8; 256];
+            let mut silent_closed = false;
+            for _ in 0..4 {
+                match tls2.read(&mut scratch) {
+                    Ok(0) => {
+                        silent_closed = true;
+                        break;
+                    }
+                    Err(e)
+                        if !matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        silent_closed = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("expected preface timeout close, got {e}"),
+                }
+            }
+            assert!(
+                silent_closed,
+                "silent ALPN h2 client must time out before sending preface"
+            );
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("both H2 connections must finish and release slots")
+            .unwrap();
+        upstream_task.abort();
+
+        let forwarded = captured.lock().await.to_ascii_lowercase();
+        assert!(
+            forwarded.contains("host: app.example.com\r\n"),
+            "{forwarded}"
+        );
+        assert!(forwarded.contains("cookie: a=1; b=2\r\n"), "{forwarded}");
     }
 }
